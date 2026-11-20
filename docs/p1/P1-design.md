@@ -143,6 +143,7 @@ P1-02~05는 S1·S2 결과를 본 뒤 확정한다. 특히 S1(한글)이 실패�
 - P1-04: 기기는 `/v1/ask`에 `transcript_id`만 보낼 수 있다. 직접 쓴 문장은 거절하고, 인식 후 10분이 지난 transcript도 거절한다. 대기형 조회와 Discord 조용한 게시는 기존 경로를 그대로 쓴다.
   `displayed`는 `POST /v1/ask/{id}/displayed {page:1, since_speech_end_ms?}`(§4의 `/v1/requests/{id}/displayed` 대신 ask 경로 아래). 기기 토큰·소유 principal·답이 있을 때만, 요청당 처음 1회만 기록한다.
 - P1-05 G2 Chris 앱: 질문 왕복 확인 (device-test-plan §3). 설치형 앱의 WebView origin은 `http://127.0.0.1:<실행마다 바뀌는 포트>`라서 relay가 루프백 한정 포트 와일드카드를 허용한다. Private build는 5분 잠금 미지원(Even 문서).
+- 답 음성 읽기(TTS): [tts-design.md](tts-design.md). G2에 스피커가 없어 iPhone(스피커·이어폰)에서 읽는다.
 - 미확인: 환경별 무음 기준값, 다른 문장·환경의 인식률, AT-23/AT-24.
 
 ## 9. 설계 결정

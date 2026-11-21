@@ -65,6 +65,11 @@ npm run admin -- purge                                 # 보존 정책 즉시 �
 ```
 Discord의 메시지는 어떤 도구로도 삭제하지 않는다. 시험 글은 증거로 남긴다.
 
+대화 대상(채널·TF 스레드): `config/targets.json`(저장소 제외, 형식은 `config/targets.example.json`)을 고친 뒤 재시작해야 반영된다.
+`tf_auto`를 켜 두면 TF 부모 채널 아래에서 중계 봇이 멤버인 활성 TF 스레드(`TF-YYYY-NNN | 제목`)는 재시작 없이 목록에 들어오고
+(5분마다, 안경 목록을 열 때 1분 넘었으면 다시 읽음), 보관·잠금되거나 중계 봇이 빠지면 목록에서 빠진다.
+`npm run admin -- devices`가 기기별 현재 대상을 보여 준다. 설계·결정·실증 절차는 [docs/multi-target.md](docs/multi-target.md).
+
 ## 6. 상태 저장소 복구
 
 - DB 파일: `RELAY_DB_PATH` (+ `-wal`, `-shm`). 백업은 **서비스 중지 후** `sqlite3 relay.sqlite ".backup relay-YYYYMMDD.sqlite"`.

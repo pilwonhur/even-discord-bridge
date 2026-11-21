@@ -5,7 +5,7 @@
 //   node src/admin.ts confirm-posted <id> <discord_message_id>   delivery_unknown → awaiting_reply after manual check
 //   node src/admin.ts purge                    apply retention now
 //   node src/admin.ts pair <6-digit code>      approve the G2 app pairing whose code is on the glasses (P1-02)
-//   node src/admin.ts devices                  paired devices (no tokens)
+//   node src/admin.ts devices                  paired devices (no tokens) and each one's current target alias
 //   node src/admin.ts revoke-device <id>       cut a paired device off immediately
 //   node src/admin.ts rms [n]                  loudness of the last n recordings (default 20) + suggested silence cutoff
 //   node src/admin.ts set-rms <50..30000>      save the silence cutoff (data/stt-min-rms.txt) and restart the relay
@@ -36,6 +36,7 @@ try {
         id: r.id,
         status: r.status,
         template: r.template,
+        target: r.target,
         created_at: new Date(r.created_at).toISOString(),
         discord_message_id: r.discord_message_id,
         error_code: r.error_code,
@@ -68,7 +69,8 @@ try {
     if (!p) process.exitCode = 1;
   } else if (cmd === 'devices') {
     const iso = (t: number | null) => (t === null ? null : new Date(t).toISOString());
-    out(store.devices().map((d) => ({ id: d.id, principal_id: d.principal_id, created_at: iso(d.created_at), last_seen_at: iso(d.last_seen_at), revoked_at: iso(d.revoked_at) })));
+    // target: the stored selection (no row = default); the relay re-validates it on the next app call.
+    out(store.devices().map((d) => ({ id: d.id, principal_id: d.principal_id, target: store.deviceTarget(d.principal_id)?.target_alias ?? '(default)', created_at: iso(d.created_at), last_seen_at: iso(d.last_seen_at), revoked_at: iso(d.revoked_at) })));
   } else if (cmd === 'revoke-device' && a) {
     const ok = store.revokeDevice(a, now);
     out({ ok, note: ok ? 'revoked; takes effect on the next request' : 'no active device with this id' });

@@ -111,4 +111,21 @@ CREATE TABLE transcripts (
 );
 `,
   },
+  {
+    version: 3,
+    sql: `
+-- Multi-target routing (requirement FR-03): the registry version of the target a
+-- request was pinned to at acceptance (target alias and channel_id were already per request).
+-- NULL for requests from before the registry.
+ALTER TABLE requests ADD COLUMN target_version TEXT;
+-- FR-02: each paired device's current target, kept across app and relay restarts ("last opened").
+-- No row = the default target.
+CREATE TABLE device_targets (
+  principal_id   TEXT PRIMARY KEY,
+  target_alias   TEXT NOT NULL,
+  target_version TEXT NOT NULL,
+  updated_at     INTEGER NOT NULL
+);
+`,
+  },
 ];

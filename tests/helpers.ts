@@ -1,7 +1,7 @@
 // Test harness: mock-mode app on an ephemeral loopback port with a shared FakeDiscord,
 // a controllable clock, a recording sleep and a captured log sink.
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../src/app.ts';
@@ -40,10 +40,21 @@ export interface Harness {
 }
 
 export async function harness(
-  o: { chris?: MockChrisMode; contentIntent?: boolean; readinessProblems?: string[]; dir?: string; fake?: FakeDiscord; transcriber?: Transcriber } = {},
+  o: {
+    chris?: MockChrisMode;
+    contentIntent?: boolean;
+    readinessProblems?: string[];
+    dir?: string;
+    fake?: FakeDiscord;
+    transcriber?: Transcriber;
+    /** Multi-target registry document (written to <dir>/targets.json and named by RELAY_TARGETS_FILE). */
+    targets?: unknown;
+  } = {},
 ): Promise<Harness> {
   const dir = o.dir ?? mkdtempSync(join(tmpdir(), 'relay-test-'));
+  if (o.targets !== undefined) writeFileSync(join(dir, 'targets.json'), JSON.stringify(o.targets));
   const env = {
+    ...(o.targets !== undefined ? { RELAY_TARGETS_FILE: join(dir, 'targets.json') } : {}),
     RELAY_MODE: 'mock',
     RELAY_CLIENT_TOKEN: TOKEN,
     RELAY_PRINCIPAL_ID: 'owner',
@@ -58,6 +69,7 @@ export async function harness(
     new FakeDiscord({
       guildId: config.guildId,
       channelId: config.channelId,
+      extraChannelIds: config.targets.all.map((t) => t.channelId),
       relayBotId: config.relayBotId,
       chrisBotId: config.chrisBotId,
       messageContentIntent: o.contentIntent ?? true,
@@ -157,4 +169,30 @@ export async function harness(
 /** Posts a message as the (mock) Chris bot. */
 export function chrisSays(h: Harness, content: string, referenceMessageId: string | null = null) {
   return h.fake.post({ authorId: h.app.config.chrisBotId, authorIsBot: true, content, referenceMessageId });
+}
+
+/** Plain JSON call (bearer optional). */
+export async function call(h: Harness, path: string, init: { method?: string; token?: string | null; json?: unknown } = {}) {
+  const headers: Record<string, string> = {};
+  if (init.token) headers.authorization = `Bearer ${init.token}`;
+  if (init.json !== undefined) headers['content-type'] = 'application/json';
+  const res = await fetch(`${h.base}${path}`, { method: init.method ?? 'POST', headers, body: init.json === undefined ? undefined : JSON.stringify(init.json) });
+  return { status: res.status, json: (await res.json().catch(() => ({}))) as any };
+}
+
+/** Pairs a G2 device (start → operator approves → claim). */
+export async function pairDevice(h: Harness): Promise<{ token: string; deviceId: string; principalId: string }> {
+  const s = await call(h, '/v1/pairing/start');
+  const claim = { pairing_id: s.json.pairing_id, claim_secret: s.json.claim_secret };
+  if (!h.app.store.approvePairing(s.json.code, h.clock.t)) throw new Error('approve failed');
+  const c = await call(h, '/v1/pairing/claim', { json: claim });
+  if (c.status !== 200) throw new Error(`claim ${c.status}`);
+  return { token: c.json.device_token, deviceId: c.json.device_id, principalId: `${h.app.config.principalId}.g2.${c.json.device_id}` };
+}
+
+/** A server-side transcript for a device (as if /v1/transcriptions had recognised `text`). */
+export function transcriptFor(h: Harness, principalId: string, text: string): string {
+  const id = randomUUID();
+  h.app.store.insertTranscript({ id, principal_id: principalId, text, audio_ms: 1000, stt_ms: 100, model: 'fake', created_at: h.clock.t });
+  return id;
 }

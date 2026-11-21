@@ -3,8 +3,9 @@
 // The bot token is only placed in the Authorization header / IDENTIFY payload and
 // is never logged.
 import type { Logger } from '../log.ts';
+import type { Target } from '../targets.ts';
 import { SendError } from './types.ts';
-import type { AdapterHandlers, DiscordAdapter, IncomingMessage, Readiness, SendParams } from './types.ts';
+import type { AdapterHandlers, DiscordAdapter, Discovery, IncomingMessage, Readiness, SendParams, TargetCheck, TargetCheckDepth } from './types.ts';
 
 const API = 'https://discord.com/api/v10';
 const UA = 'DiscordBot (https://example.invalid/even-discord-bridge, 0.1.0)';
@@ -12,7 +13,11 @@ const UA = 'DiscordBot (https://example.invalid/even-discord-bridge, 0.1.0)';
 const INTENTS = (1 << 0) | (1 << 9) | (1 << 15);
 const FLAG_MESSAGE_CONTENT = 1 << 18;
 const FLAG_MESSAGE_CONTENT_LIMITED = 1 << 19;
-const P = { ADMINISTRATOR: 1n << 3n, VIEW_CHANNEL: 1n << 10n, SEND_MESSAGES: 1n << 11n, READ_MESSAGE_HISTORY: 1n << 16n };
+const P = { ADMINISTRATOR: 1n << 3n, VIEW_CHANNEL: 1n << 10n, SEND_MESSAGES: 1n << 11n, READ_MESSAGE_HISTORY: 1n << 16n, SEND_MESSAGES_IN_THREADS: 1n << 38n };
+// Discord channel types: GUILD_TEXT 0, PUBLIC_THREAD 11, PRIVATE_THREAD 12.
+const TEXT = 0;
+const THREADS = new Set([11, 12]);
+const PRIVATE_THREAD = 12;
 const FATAL_CLOSE = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
 const NOT_SENT_CAUSES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'CERT_HAS_EXPIRED']);
 
@@ -22,7 +27,8 @@ const FLAG_SUPPRESS_NOTIFICATIONS = 1 << 12;
 export interface RealDiscordOptions {
   token: string;
   guildId: string;
-  channelId: string;
+  /** Registered target channels/threads (live: discovered TFs come and go); gateway messages from anywhere else are dropped unread. */
+  isTargetChannel: (channelId: string) => boolean;
   relayBotId: string;
   chrisBotId: string;
   logger: Logger;
@@ -80,30 +86,80 @@ export class RealDiscord implements DiscordAdapter {
       const flags = Number(app.body?.flags ?? 0);
       if (!(flags & (FLAG_MESSAGE_CONTENT | FLAG_MESSAGE_CONTENT_LIMITED))) problems.push('message_content_intent_missing');
 
-      const ch = await this.getJson(`/channels/${this.o.channelId}`);
-      if (ch.status !== 200) problems.push(`channel_unreadable_http_${ch.status}`);
-      else {
-        if (ch.body.guild_id !== this.o.guildId) problems.push('channel_guild_mismatch');
-        if (ch.body.type !== 0) problems.push('channel_not_guild_text');
-      }
-
       const chris = await this.getJson(`/guilds/${this.o.guildId}/members/${this.o.chrisBotId}`);
       if (chris.status !== 200) problems.push(`chris_not_member_http_${chris.status}`);
       else if (chris.body?.user?.bot !== true) problems.push('chris_id_is_not_a_bot');
 
+      // Per-channel permissions are checked per target (checkTarget); Administrator is refused outright.
       const member = await this.getJson(`/guilds/${this.o.guildId}/members/${this.o.relayBotId}`);
       const roles = await this.getJson(`/guilds/${this.o.guildId}/roles`);
-      if (member.status === 200 && roles.status === 200 && ch.status === 200) {
-        const perms = computePermissions(this.o.guildId, member.body.roles ?? [], roles.body, ch.body.permission_overwrites ?? [], this.o.relayBotId);
-        if (perms.admin) problems.push('relay_bot_has_administrator');
-        for (const [name, bit] of [['view_channel', P.VIEW_CHANNEL], ['send_messages', P.SEND_MESSAGES], ['read_message_history', P.READ_MESSAGE_HISTORY]] as const) {
-          if (!(perms.value & bit)) problems.push(`missing_permission_${name}`);
-        }
+      if (member.status === 200 && roles.status === 200) {
+        if (computePermissions(this.o.guildId, member.body.roles ?? [], roles.body, [], this.o.relayBotId).admin) problems.push('relay_bot_has_administrator');
       } else problems.push('permissions_unverifiable');
     } catch (e) {
       problems.push(`readiness_check_error:${(e as Error).name}`);
     }
     return { ready: problems.length === 0, problems };
+  }
+
+  async checkTarget(t: Target, depth: TargetCheckDepth): Promise<TargetCheck> {
+    const no = (reason: string, definitive = true): TargetCheck => ({ ok: false, reason, definitive });
+    const httpNo = (status: number, what: string): TargetCheck =>
+      status === 404 ? no(`${what}not_found`) : status === 401 || status === 403 ? no(`${what}no_access`) : no(`check_http_${status}`, false);
+    try {
+      const ch = await this.getJson(`/channels/${t.channelId}`);
+      if (ch.status !== 200) return httpNo(ch.status, '');
+      const c = ch.body ?? {};
+      if (c.guild_id !== this.o.guildId) return no('guild_mismatch');
+      if (t.kind === 'channel') {
+        if (c.type !== TEXT) return no('not_a_text_channel');
+      } else {
+        if (!THREADS.has(c.type)) return no('not_a_thread');
+        if (c.parent_id !== t.parentId) return no('parent_mismatch');
+        // Posting in an archived (unlocked) thread would unarchive it: never post there (FR-05).
+        if (c.thread_metadata?.locked) return no('thread_locked');
+        if (c.thread_metadata?.archived) return no('thread_archived');
+        if (c.type === PRIVATE_THREAD) {
+          // Without Manage Threads (never granted) a private thread is only visible to its members.
+          const m = await this.getJson(`/channels/${t.channelId}/thread-members/${this.o.relayBotId}`);
+          if (m.status === 404) return no('not_thread_member');
+          if (m.status !== 200) return httpNo(m.status, 'thread_member_');
+        }
+      }
+      if (depth === 'state') return { ok: true };
+      // Threads have no overwrites of their own: permissions come from the parent channel.
+      const permCh = t.kind === 'thread' ? await this.getJson(`/channels/${t.parentId}`) : ch;
+      if (permCh.status !== 200) return httpNo(permCh.status, 'parent_');
+      const member = await this.getJson(`/guilds/${this.o.guildId}/members/${this.o.relayBotId}`);
+      const roles = await this.getJson(`/guilds/${this.o.guildId}/roles`);
+      if (member.status !== 200 || roles.status !== 200) return no('permissions_unverifiable', false);
+      const perms = computePermissions(this.o.guildId, member.body.roles ?? [], roles.body, permCh.body.permission_overwrites ?? [], this.o.relayBotId);
+      const need: [string, bigint][] = [
+        ['view_channel', P.VIEW_CHANNEL],
+        t.kind === 'thread' ? ['send_messages_in_threads', P.SEND_MESSAGES_IN_THREADS] : ['send_messages', P.SEND_MESSAGES],
+        ['read_message_history', P.READ_MESSAGE_HISTORY],
+      ];
+      for (const [name, bit] of need) if (!(perms.value & bit)) return no(`missing_permission_${name}`);
+      return { ok: true };
+    } catch (e) {
+      return no(`check_error_${(e as Error).name}`, false);
+    }
+  }
+
+  async discoverThreads(parentId: string): Promise<Discovery> {
+    try {
+      // Without Manage Threads the list holds only threads the bot can see; `members` names the ones it joined.
+      const r = await this.getJson(`/guilds/${this.o.guildId}/threads/active`);
+      if (r.status !== 200 || !Array.isArray(r.body?.threads)) return { ok: false, reason: `discovery_http_${r.status}` };
+      const joined = new Set((Array.isArray(r.body.members) ? r.body.members : []).filter((m: Json) => String(m.user_id ?? this.o.relayBotId) === this.o.relayBotId).map((m: Json) => String(m.id)));
+      const threads = (r.body.threads as Json[])
+        .filter((t) => t.guild_id === this.o.guildId && t.parent_id === parentId && THREADS.has(t.type) && joined.has(String(t.id)))
+        .filter((t) => !t.thread_metadata?.archived && !t.thread_metadata?.locked)
+        .map((t) => ({ channelId: String(t.id), name: String(t.name ?? '') }));
+      return { ok: true, threads };
+    } catch (e) {
+      return { ok: false, reason: `discovery_error_${(e as Error).name}` };
+    }
   }
 
   async send(p: SendParams): Promise<{ messageId: string }> {
@@ -260,7 +316,7 @@ export class RealDiscord implements DiscordAdapter {
       return;
     }
     if (t === 'MESSAGE_CREATE' || t === 'MESSAGE_UPDATE') {
-      if (d.channel_id !== this.o.channelId) return; // other channels are not read or stored
+      if (!this.o.isTargetChannel(String(d.channel_id))) return; // unregistered channels are not read or stored
       const m = toIncoming(d, t === 'MESSAGE_CREATE' ? 'create' : 'update', this.o.guildId);
       if (m) this.h?.onMessage(m);
     }
@@ -288,8 +344,9 @@ export class RealDiscord implements DiscordAdapter {
   }
 }
 
-function toIncoming(d: Json, type: 'create' | 'update', guildId: string): IncomingMessage | null {
+export function toIncoming(d: Json, type: 'create' | 'update', guildId: string): IncomingMessage | null {
   if (!d?.id || !d.author?.id) return null; // partial updates (e.g. embed-only) are ignored
+  const ref = d.message_reference;
   return {
     type,
     id: String(d.id),
@@ -298,7 +355,10 @@ function toIncoming(d: Json, type: 'create' | 'update', guildId: string): Incomi
     authorId: String(d.author.id),
     authorIsBot: d.author.bot === true,
     content: typeof d.content === 'string' ? d.content : '',
-    referenceMessageId: d.message_reference?.message_id ? String(d.message_reference.message_id) : null,
+    referenceMessageId: ref?.message_id ? String(ref.message_id) : null,
+    referenceChannelId: ref?.channel_id ? String(ref.channel_id) : null,
+    // message_reference.type: absent or 0 = reply, 1 = forward (a copy, possibly from another channel).
+    referenceKind: ref ? (ref.type === undefined || ref.type === 0 ? 'reply' : ref.type === 1 ? 'forward' : 'other') : undefined,
     editedTimestamp: d.edited_timestamp ?? null,
     hasAttachmentsOrEmbeds: (d.attachments?.length ?? 0) > 0 || (d.embeds?.length ?? 0) > 0,
   };

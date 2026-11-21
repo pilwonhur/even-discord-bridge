@@ -15,6 +15,8 @@ set -a; . ./config/live.env; set +a
 for v in DISCORD_GUILD_ID DISCORD_CHANNEL_ID DISCORD_RELAY_BOT_ID DISCORD_CHRIS_BOT_ID; do
   [ -n "${(P)v:-}" ] || { echo "config/live.env: $v is empty" >&2; exit 1; }
 done
+# Multi-target registry (untracked; see config/targets.example.json). Absent → Chris channel only, as before.
+if [ -z "${RELAY_TARGETS_FILE:-}" ] && [ -f config/targets.json ]; then export RELAY_TARGETS_FILE=./config/targets.json; fi
 export DISCORD_BOT_TOKEN="$(kc even-relay-discord-bot-token)"
 export RELAY_VOICE_TOKEN="$(kc even-relay-voice-token)"
 export RELAY_CLIENT_TOKEN="$(kc even-relay-client-token)"

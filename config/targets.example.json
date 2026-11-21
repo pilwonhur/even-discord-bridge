@@ -1,0 +1,16 @@
+{
+  "default": "chris-primary",
+  "targets": [
+    { "alias": "chris-primary", "label": "Chris 기본", "kind": "channel", "channel_id": "<DISCORD_CHANNEL_ID>" },
+    {
+      "alias": "tf-example",
+      "label": "예시 TF",
+      "kind": "thread",
+      "channel_id": "<thread ID>",
+      "parent_id": "<TF parent channel ID>",
+      "tf_id": "TF-0000-000",
+      "enabled": false
+    }
+  ],
+  "tf_auto": { "parent_id": "<TF parent channel ID>" }
+}

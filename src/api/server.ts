@@ -11,12 +11,17 @@
 //   POST /v1/transcriptions  (device token) application/octet-stream PCM s16le 16 kHz mono ≤ 30 s
 //   POST /v1/ask {"transcript_id":"…"}  (device token: server-side transcript only, never client text)
 //   POST /v1/ask/{id}/displayed {page:1, since_speech_end_ms?}  (device token: reply reached the lens; first call only)
+// Multi-target (docs/multi-target.md; device token only, aliases only, no Discord IDs):
+//   GET  /v1/targets                     → {current, targets:[{alias,label,kind,tf_id,available,reason}], notice}
+//   POST /v1/targets/select {target}     → {current}   409 switch_blocked_pending | target_unavailable, 404 target_not_found
+//   POST /v1/ask {transcript_id, target?} goes to the device's current target; a different `target` → 409 target_mismatch
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage as HttpReq, Server, ServerResponse } from 'node:http';
 import type { Pairing } from '../devices.ts';
 import type { Logger } from '../log.ts';
 import type { RelayService } from '../service.ts';
+import { viewOf } from '../targets.ts';
 import { isTemplateName } from '../templates.ts';
 import { MAX_PCM_BYTES, MIN_PCM_BYTES, pcmStats } from '../stt.ts';
 import type { Transcriber } from '../stt.ts';
@@ -48,6 +53,7 @@ export const TRANSCRIPT_TTL_MS = 10 * 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ALLOWED_FIELDS = new Set(['target', 'template', 'arguments']);
 const ASK_FIELDS = new Set(['target', 'text', 'transcript_id', 'wait_seconds']);
+const SELECT_FIELDS = new Set(['target']);
 const CLAIM_FIELDS = new Set(['pairing_id', 'claim_secret']);
 const DEFAULT_WAIT_S = 25;
 const MAX_WAIT_S = 55;
@@ -63,10 +69,13 @@ const MAX_BODY = 4096;
 class HttpError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message = code) {
+  /** Extra JSON fields for the error body (e.g. the current target after a refused switch). */
+  extra: Record<string, unknown>;
+  constructor(status: number, code: string, message = code, extra: Record<string, unknown> = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.extra = extra;
   }
 }
 
@@ -229,6 +238,33 @@ export function createApiServer(d: ApiDeps): Server {
         return send(res, 200, { transcript_id: id, text, no_speech: !text, stt_ms: sttMs, ...base }, extra);
       }
 
+      // ---- Multi-target: the paired G2 app lists and switches its conversation target (FR-01, FR-02).
+      if (url.pathname === '/v1/targets' || url.pathname === '/v1/targets/select') {
+        if (!isDevice) throw new HttpError(403, 'scope_not_allowed');
+        if (req.method === 'GET' && url.pathname === '/v1/targets') {
+          await d.service.refreshListIfStale(); // a TF opened since the last discovery shows up when the list opens
+          const cur = await d.service.currentTarget(auth.principalId, { fresh: true });
+          status = 200;
+          return send(res, 200, { current: viewOf(cur.target), targets: d.service.listTargets(), notice: cur.notice }, extra);
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/targets/select') {
+          if (!d.limiter.allow(auth.principalId)) throw new HttpError(429, 'rate_limited');
+          const body = await readJson(req);
+          if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new HttpError(400, 'invalid_request');
+          if (Object.keys(body).some((k) => !SELECT_FIELDS.has(k))) throw new HttpError(400, 'unsupported_field');
+          const alias = (body as { target?: unknown }).target;
+          if (typeof alias !== 'string' || alias.length > 64) throw new HttpError(400, 'target_required');
+          const r = await d.service.selectTarget(auth.principalId, alias);
+          if (!r.ok) {
+            const cur = await d.service.currentTarget(auth.principalId);
+            throw new HttpError(r.code === 'target_not_found' ? 404 : 409, r.code, r.code, { current: viewOf(cur.target), notice: cur.notice, ...(r.reason ? { reason: r.reason } : {}) });
+          }
+          status = 200;
+          return send(res, 200, { current: viewOf(r.target) }, extra);
+        }
+        throw new HttpError(404, 'not_found');
+      }
+
       if (req.method === 'POST' && url.pathname === '/v1/ask') {
         if (!auth.scopes.includes('free_text') && !isDevice) throw new HttpError(403, 'scope_not_allowed');
         if (!d.limiter.allow(auth.principalId)) throw new HttpError(429, 'rate_limited');
@@ -239,7 +275,8 @@ export function createApiServer(d: ApiDeps): Server {
         const extraFields = Object.keys(body).filter((k) => !ASK_FIELDS.has(k));
         if (extraFields.length) throw new HttpError(400, 'unsupported_field', `unsupported fields: ${extraFields.join(', ')}`);
         const b = body as { target?: unknown; text?: unknown; transcript_id?: unknown; wait_seconds?: unknown };
-        if (b.target !== undefined && b.target !== d.targetAlias) throw new HttpError(403, 'target_not_allowed');
+        if (!isDevice && b.target !== undefined && b.target !== d.targetAlias) throw new HttpError(403, 'target_not_allowed');
+        if (isDevice && b.target !== undefined && typeof b.target !== 'string') throw new HttpError(400, 'target_required');
         const wait = waitSeconds(b.wait_seconds);
         let raw: unknown = b.text;
         if (isDevice) {
@@ -254,7 +291,17 @@ export function createApiServer(d: ApiDeps): Server {
         }
         const t = normalizeVoiceText(raw);
         if (!t.ok) throw new HttpError(400, t.code);
-        const r = d.service.submitText(auth.principalId, typeof keyHdr === 'string' ? keyHdr.toLowerCase() : null, d.targetAlias, t.text);
+        // Siri/voice token: the default target only (checked above). Paired G2: its current target, re-checked
+        // now; the app names the target it showed on the confirm screen, and a mismatch is never sent.
+        let target = d.service.defaultTarget;
+        if (isDevice) {
+          const cur = await d.service.currentTarget(auth.principalId, { fresh: true });
+          if (b.target !== undefined && b.target !== cur.target.alias) {
+            throw new HttpError(409, cur.notice ? 'target_unavailable' : 'target_mismatch', 'target differs from the current target', { target: viewOf(cur.target), notice: cur.notice });
+          }
+          target = cur.target;
+        }
+        const r = d.service.submitText(auth.principalId, typeof keyHdr === 'string' ? keyHdr.toLowerCase() : null, target, t.text);
         if (r.kind === 'busy') throw new HttpError(409, 'channel_busy');
         if (r.kind === 'not_ready') throw new HttpError(503, 'relay_not_ready');
         if (r.kind === 'idempotency_conflict') throw new HttpError(409, 'idempotency_conflict');
@@ -317,7 +364,7 @@ export function createApiServer(d: ApiDeps): Server {
         if (b.arguments !== undefined && (typeof b.arguments !== 'object' || b.arguments === null || Array.isArray(b.arguments) || Object.keys(b.arguments).length > 0)) {
           throw new HttpError(400, 'arguments_not_allowed');
         }
-        const r = d.service.submit(auth.principalId, key.toLowerCase(), b.target, b.template);
+        const r = d.service.submit(auth.principalId, key.toLowerCase(), b.template);
         switch (r.kind) {
           case 'created':
             status = 202;
@@ -347,7 +394,7 @@ export function createApiServer(d: ApiDeps): Server {
         status = e.status;
         // Voice clients (Siri Shortcut) just show/speak `reply`, so errors carry a Korean line too.
         const voice = url.pathname === '/v1/ask' || url.pathname.startsWith('/v1/ask/');
-        send(res, e.status, { error_code: e.code, message: e.message, ...(voice ? { done: true, reply_available: false, reply: errorMessage(e.code) } : {}) }, extra);
+        send(res, e.status, { error_code: e.code, message: e.message, ...e.extra, ...(voice ? { done: true, reply_available: false, reply: errorMessage(e.code) } : {}) }, extra);
       } else {
         status = 500;
         d.logger.error('api_internal_error', { error: String(e) });

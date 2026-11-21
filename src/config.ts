@@ -1,5 +1,7 @@
 // Configuration loading with fail-fast validation (02_TECHNICAL_DESIGN §6).
 // Secrets are only read from the environment; they are never logged.
+import { legacyTargets, loadTargetsFile } from './targets.ts';
+import type { Targets } from './targets.ts';
 
 export type RelayMode = 'mock' | 'live';
 
@@ -16,7 +18,10 @@ export interface RelayConfig {
   channelId: string;
   relayBotId: string;
   chrisBotId: string;
+  /** Default target alias (RELAY_TARGET_ALIAS); its channel is channelId. */
   targetAlias: string;
+  /** Operator-approved conversation targets (src/targets.ts). Default: the single legacy target. */
+  targets: Targets;
   /** How relayed posts refer to the owner, e.g. "Discord에서 <title> 확인" (RELAY_OWNER_TITLE, default 사용자). */
   ownerTitle: string;
   replyTimeoutMs: number;
@@ -104,6 +109,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
     }
   }
 
+  const targetAlias = env.RELAY_TARGET_ALIAS || 'chris-primary';
+  // Only an explicitly named file is read (tests and mock runs never pick up a local live registry).
+  const targets = env.RELAY_TARGETS_FILE
+    ? loadTargetsFile(env.RELAY_TARGETS_FILE, { defaultAlias: targetAlias, defaultChannelId: ids.channelId, requireSnowflakes: mode === 'live' }, problems)
+    : legacyTargets(targetAlias, ids.channelId);
+
   const mockChrisMode = (env.RELAY_MOCK_CHRIS || 'request_id') as RelayConfig['mockChrisMode'];
   if (!['request_id', 'reference', 'none', 'silent'].includes(mockChrisMode)) problems.push('RELAY_MOCK_CHRIS invalid');
 
@@ -117,7 +128,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
     principalId,
     principalDisabled: env.RELAY_PRINCIPAL_DISABLED === '1',
     ...ids,
-    targetAlias: env.RELAY_TARGET_ALIAS || 'chris-primary',
+    targetAlias,
+    targets: targets ?? legacyTargets(targetAlias, ids.channelId),
     ownerTitle: env.RELAY_OWNER_TITLE || '사용자',
     replyTimeoutMs: int(env, 'RELAY_REPLY_TIMEOUT_SECONDS', 120, problems) * 1000,
     allowedOrigins: (env.RELAY_ALLOWED_ORIGIN || '').split(',').map((x) => x.trim()).filter(Boolean),

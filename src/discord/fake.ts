@@ -1,7 +1,8 @@
 // In-memory Discord stand-in with fault injection and a MOCK Chris responder.
 // Everything produced here is labelled mock; it is never evidence of a real Chris reply.
+import type { Target } from '../targets.ts';
 import { SendError } from './types.ts';
-import type { AdapterHandlers, DiscordAdapter, IncomingMessage, Readiness, SendParams } from './types.ts';
+import type { AdapterHandlers, DiscordAdapter, Discovery, IncomingMessage, Readiness, SendParams, TargetCheck, TargetCheckDepth } from './types.ts';
 
 export interface FakeMessage {
   id: string;
@@ -10,9 +11,18 @@ export interface FakeMessage {
   authorIsBot: boolean;
   content: string;
   referenceMessageId: string | null;
+  referenceChannelId?: string | null;
+  referenceKind?: 'reply' | 'forward' | 'other';
   editedTimestamp: string | null;
   nonce: string | null;
   silent: boolean;
+}
+
+/** Simulated Discord-side state of a target channel/thread (checkTarget, send). */
+export interface FakeTargetState {
+  access?: 'ok' | 'no_access' | 'not_found' | 'error';
+  archived?: boolean;
+  locked?: boolean;
 }
 
 export type MockChrisMode = 'request_id' | 'reference' | 'none' | 'silent';
@@ -20,6 +30,8 @@ export type MockChrisMode = 'request_id' | 'reference' | 'none' | 'silent';
 export interface FakeOptions {
   guildId: string;
   channelId: string;
+  /** Further channels/threads that exist (besides channelId). */
+  extraChannelIds?: string[];
   relayBotId: string;
   chrisBotId: string;
   messageContentIntent?: boolean;
@@ -48,6 +60,13 @@ export class FakeDiscord implements DiscordAdapter {
   private faults: SendFault[] = [];
   private seq = 1_600_000_000_000_000_000n;
   private timers = new Set<ReturnType<typeof setTimeout>>();
+  readonly targetState = new Map<string, FakeTargetState>();
+  readonly targetChecks: { alias: string; depth: TargetCheckDepth }[] = [];
+  /** Simulated threads for tf_auto discovery (state: targetState). */
+  readonly threads = new Map<string, { parentId: string; name: string; member: boolean }>();
+  /** Next discoverThreads() calls fail (non-definitive), e.g. a network error. */
+  discoveryFailures = 0;
+  discoveryCalls = 0;
 
   constructor(opts: FakeOptions) {
     this.opts = { messageContentIntent: true, readinessProblems: [], ...opts };
@@ -78,6 +97,32 @@ export class FakeDiscord implements DiscordAdapter {
     return { ready: problems.length === 0, problems };
   }
 
+  async checkTarget(t: Target, depth: TargetCheckDepth): Promise<TargetCheck> {
+    this.targetChecks.push({ alias: t.alias, depth });
+    const st = this.targetState.get(t.channelId) ?? {};
+    if (!this.exists(t.channelId) || st.access === 'not_found') return { ok: false, reason: 'not_found', definitive: true };
+    if (st.access === 'no_access') return { ok: false, reason: 'no_access', definitive: true };
+    if (st.access === 'error') return { ok: false, reason: 'check_error_fake', definitive: false };
+    if (st.locked) return { ok: false, reason: 'thread_locked', definitive: true };
+    if (st.archived) return { ok: false, reason: 'thread_archived', definitive: true };
+    return { ok: true };
+  }
+
+  async discoverThreads(parentId: string): Promise<Discovery> {
+    this.discoveryCalls++;
+    if (this.discoveryFailures > 0) {
+      this.discoveryFailures--;
+      return { ok: false, reason: 'discovery_error_fake' };
+    }
+    const threads = [...this.threads.entries()]
+      .filter(([id, t]) => {
+        const st = this.targetState.get(id) ?? {};
+        return t.parentId === parentId && t.member && !st.archived && !st.locked && (st.access ?? 'ok') === 'ok';
+      })
+      .map(([channelId, t]) => ({ channelId, name: t.name }));
+    return { ok: true, threads };
+  }
+
   async send(p: SendParams): Promise<{ messageId: string }> {
     this.sendAttempts.push({ at: Date.now(), nonce: p.nonce });
     const fault = this.faults.shift();
@@ -85,11 +130,16 @@ export class FakeDiscord implements DiscordAdapter {
     if (fault?.kind === 'not_sent') throw new SendError('not_sent', 'fake_connection_refused');
     if (fault?.kind === 'rate_limited') throw new SendError('rate_limited', 'http_429', fault.retryAfterMs);
     if (fault?.kind === 'unknown_without_post') throw new SendError('unknown', 'fake_timeout');
-    if (p.channelId !== this.opts.channelId) throw new SendError('not_sent', 'fake_unknown_channel');
+    if (!this.exists(p.channelId)) throw new SendError('not_sent', 'fake_unknown_channel');
+    const st = this.targetState.get(p.channelId);
+    if (st?.access === 'no_access' || st?.access === 'not_found') throw new SendError('not_sent', 'http_403_50001');
+    if (st?.locked) throw new SendError('not_sent', 'http_403_50083');
+    // Discord: a post in an archived, unlocked thread unarchives it. The relay must never get here.
+    if (st?.archived) st.archived = false;
     // enforce_nonce semantics: same nonce within the window returns the existing message.
     const dup = this.messages.find((m) => m.nonce === p.nonce && m.authorId === this.opts.relayBotId);
     if (dup) return { messageId: dup.id };
-    const msg = this.post({ authorId: this.opts.relayBotId, authorIsBot: true, content: p.content, nonce: p.nonce, silent: p.silent ?? false });
+    const msg = this.post({ authorId: this.opts.relayBotId, authorIsBot: true, channelId: p.channelId, content: p.content, nonce: p.nonce, silent: p.silent ?? false });
     this.maybeChrisReply(msg);
     if (fault?.kind === 'lost_response') throw new SendError('unknown', 'fake_response_lost');
     return { messageId: msg.id };
@@ -107,6 +157,11 @@ export class FakeDiscord implements DiscordAdapter {
   }
 
   // ---- test controls --------------------------------------------------------
+
+  /** A thread under a parent (a TF opened by Chris). member: the relay bot was added to it. */
+  addThread(channelId: string, o: { parentId: string; name: string; member?: boolean }): void {
+    this.threads.set(channelId, { parentId: o.parentId, name: o.name, member: o.member ?? true });
+  }
 
   injectFault(f: SendFault): void {
     this.faults.push(f);
@@ -128,7 +183,17 @@ export class FakeDiscord implements DiscordAdapter {
   }
 
   /** Posts a message as any author and delivers MESSAGE_CREATE if connected. */
-  post(m: { authorId: string; authorIsBot?: boolean; content: string; referenceMessageId?: string | null; channelId?: string; nonce?: string | null; silent?: boolean }): FakeMessage {
+  post(m: {
+    authorId: string;
+    authorIsBot?: boolean;
+    content: string;
+    referenceMessageId?: string | null;
+    referenceChannelId?: string | null;
+    referenceKind?: 'reply' | 'forward' | 'other';
+    channelId?: string;
+    nonce?: string | null;
+    silent?: boolean;
+  }): FakeMessage {
     const msg: FakeMessage = {
       id: String(++this.seq),
       channelId: m.channelId ?? this.opts.channelId,
@@ -136,6 +201,8 @@ export class FakeDiscord implements DiscordAdapter {
       authorIsBot: m.authorIsBot ?? false,
       content: m.content,
       referenceMessageId: m.referenceMessageId ?? null,
+      referenceChannelId: m.referenceChannelId ?? null,
+      referenceKind: m.referenceKind ?? (m.referenceMessageId ? 'reply' : undefined),
       editedTimestamp: null,
       nonce: m.nonce ?? null,
       silent: m.silent ?? false,
@@ -165,6 +232,10 @@ export class FakeDiscord implements DiscordAdapter {
 
   // ---- internals ------------------------------------------------------------
 
+  private exists(channelId: string): boolean {
+    return channelId === this.opts.channelId || (this.opts.extraChannelIds ?? []).includes(channelId) || this.threads.has(channelId);
+  }
+
   private deliver(msg: FakeMessage, type: 'create' | 'update'): void {
     if (this.connected && this.handlers) this.handlers.onMessage(this.toIncoming(msg, type));
   }
@@ -181,6 +252,8 @@ export class FakeDiscord implements DiscordAdapter {
       authorIsBot: m.authorIsBot,
       content: hidden ? '' : m.content,
       referenceMessageId: m.referenceMessageId,
+      referenceChannelId: m.referenceChannelId ?? null,
+      referenceKind: m.referenceKind,
       editedTimestamp: m.editedTimestamp,
       hasAttachmentsOrEmbeds: false,
     };
@@ -198,6 +271,7 @@ export class FakeDiscord implements DiscordAdapter {
         authorId: this.opts.chrisBotId,
         authorIsBot: true,
         content: text,
+        channelId: req.channelId,
         referenceMessageId: chris.mode === 'reference' ? req.id : null,
       });
     }, chris.delayMs ?? 0);

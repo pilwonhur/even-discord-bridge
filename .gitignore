@@ -9,6 +9,7 @@ data/
 
 # Local, server-specific configuration (copy the *.example files)
 config/live.env
+config/targets.json
 app/.env.local
 app/app.json
 

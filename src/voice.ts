@@ -75,10 +75,24 @@ export function statusMessage(status: string, errorCode: string | null): string 
     case 'ambiguous_response':
       return '답을 이 질문과 확실히 연결하지 못했습니다. Discord에서 확인해 주세요.';
     case 'failed':
+      if (errorCode?.startsWith('target_')) return `${targetReason(errorCode.slice(7))} 보내지 않았습니다.`;
       return `전송에 실패했습니다 (${errorCode ?? 'unknown'}).`;
     default:
       return '';
   }
+}
+
+/** Why a target cannot be used, as a short Korean phrase (TargetCheck.reason / 'removed'). */
+export function targetReason(reason: string): string {
+  const m: Record<string, string> = {
+    thread_archived: 'TF 스레드가 보관되어',
+    thread_locked: 'TF 스레드가 잠겨 있어',
+    not_thread_member: '중계 봇이 TF 스레드 멤버가 아니어서',
+    no_access: '중계 봇이 이 대상에 접근할 수 없어',
+    not_found: '대상을 찾을 수 없어',
+    removed: '등록에서 빠진 대상이라',
+  };
+  return m[reason] ?? `이 대상을 지금 쓸 수 없어 (${reason})`;
 }
 
 export function errorMessage(code: string): string {
@@ -99,6 +113,10 @@ export function errorMessage(code: string): string {
     transcript_not_found: '인식된 문장을 찾을 수 없습니다. 다시 말해 주세요.',
     transcript_expired: '인식한 지 오래되었습니다. 다시 말해 주세요.',
     text_not_allowed_for_device: '이 기기는 음성 인식 문장만 보낼 수 있습니다.',
+    target_mismatch: '대화 대상이 바뀌었습니다. 대상을 확인하고 다시 말해 주세요.',
+    target_unavailable: '이 대화 대상은 지금 쓸 수 없어 보내지 않았습니다.',
+    target_not_found: '등록되지 않은 대화 대상입니다.',
+    switch_blocked_pending: '답을 기다리는 중이라 대상을 바꿀 수 없습니다.',
   };
   return m[code] ?? `요청을 처리하지 못했습니다 (${code}).`;
 }

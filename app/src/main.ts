@@ -1,6 +1,8 @@
-// P1-05 G2 voice app for Chris (docs/p1/P1-design.md §5). Replies can also be read aloud on the iPhone
-// (docs/p1/tts-design.md): idle 아래로 쓸기 / phone button toggles it, off by default.
-//   pairing → idle → listening → transcribing → confirm → awaiting → reply → idle   (+ error)
+// P1-05 G2 voice app for Chris (docs/p1/P1-design.md §5). 0.5: conversation targets (docs/multi-target.md):
+// idle 아래로 쓸기 opens the target list (Chris 기본, TF threads); the relay keeps each device's current target.
+// Replies are read aloud on the iPhone only on request: 두 번 on the reply screen (owner decision 5, no on/off setting).
+//   pairing → idle ⇄ targets
+//           idle → listening → transcribing → confirm → awaiting → reply → idle   (+ error)
 // The relay is the source of truth: only the device token and the last request ID are kept on the phone.
 // Audio stays in memory until it is posted to the Mac relay for whisper, then it is dropped.
 import {
@@ -18,14 +20,16 @@ import { RELAY, RelayError, api, uuid } from './api.ts';
 import type { AskView } from './api.ts';
 import { paginate } from './paginate.ts';
 import { Speaker, audioSession, sessionInfo } from './speech.ts';
+import { initialIndex, listLines, moveIndex, reasonText, targetTitle } from './targets.ts';
+import type { TargetItem, TargetView } from './targets.ts';
 
-const VERSION = '0.4.1';
+const VERSION = '0.5.0';
 const MAX_RECORD_MS = 30_000;
 const MAX_PCM_BYTES = 960_000;
 const PAGE_CHARS = 180; // tune on hardware (P1-06)
 const K_TOKEN = 'g2relay.deviceToken';
 const K_LAST = 'g2relay.lastRequestId';
-const K_SPEAK = 'g2relay.speak'; // '1' = read replies aloud (docs/p1/tts-design.md V3: off unless set)
+const K_SPEAK_OLD = 'g2relay.speak'; // 0.4.x read-aloud setting; removed in 0.5 (cleared at start)
 const K_PLAYBACK = 'g2relay.speakPlayback'; // '1' = ask for the 'playback' audio session while reading (AirPods diagnosis)
 
 // ---- phone-side log (Even app page; never sent anywhere) -------------------------------------
@@ -43,11 +47,13 @@ type State =
   | { k: 'boot' }
   | { k: 'pairing'; code: string; pairingId: string; secret: string; expiresAt: number; note: string }
   | { k: 'idle'; note: string }
+  | { k: 'targets'; list: TargetItem[]; index: number; note: string; busy: boolean }
   | { k: 'listening'; startedAt: number; hearing: boolean }
   | { k: 'transcribing' }
-  | { k: 'confirm'; transcriptId: string; text: string }
-  | { k: 'awaiting'; requestId: string; since: number; note: string }
-  | { k: 'reply'; requestId: string; text: string; pages: string[]; page: number; late: boolean }
+  // target: what this screen promises; null only with an older relay that has no targets (sends to Chris).
+  | { k: 'confirm'; transcriptId: string; text: string; target: TargetView | null; note: string }
+  | { k: 'awaiting'; requestId: string; since: number; note: string; target: TargetView | null }
+  | { k: 'reply'; requestId: string; text: string; pages: string[]; page: number; late: boolean; source: TargetView | null }
   | { k: 'error'; message: string };
 
 let st: State = { k: 'boot' };
@@ -56,8 +62,12 @@ let token = '';
 let pageReady = false;
 let gen = 0; // bumps on every state change; async loops stop when it moves on
 
-// ---- read aloud (docs/p1/tts-design.md) ---------------------------------------------------------
-let speakOn = false;
+// ---- conversation target (the relay is the source of truth; this is the last value it reported) -----
+let target: TargetView | null = null;
+/** false once the relay answered 404 to /v1/targets (pre-0.5 relay): Chris only, no list. */
+let targetsSupported = true;
+
+// ---- read aloud on request (docs/p1/tts-design.md) ------------------------------------------------
 const speaker = new Speaker({ onChange: () => render(), log });
 let micClosedAt = 0;
 
@@ -73,16 +83,6 @@ function setPlayback(on: boolean, save = true): void {
   if (save) void bridge?.setLocalStorage(K_PLAYBACK, on ? '1' : '0').catch(() => false);
   $('b-playback').textContent = `오디오 playback 고정: ${on ? '켬' : '끔'} (현재 ${sessionInfo()})`;
   if (save) log(`오디오 playback 고정 ${on ? '켬' : '끔'}`);
-}
-
-function setSpeakOn(on: boolean): void {
-  speakOn = on;
-  void bridge?.setLocalStorage(K_SPEAK, on ? '1' : '0').catch(() => false);
-  if (!on) speaker.stop();
-  $('b-speak').textContent = `음성 읽기: ${on ? '켬' : '끔'}`;
-  log(`음성 읽기 ${on ? '켬' : '끔'}${on && !speaker.available ? ' (이 휴대폰에서 읽기 불가)' : ''}`);
-  if (st.k === 'idle') set({ k: 'idle', note: on && !speaker.available ? '이 휴대폰에서 음성 읽기 불가' : `음성 읽기 ${on ? '켬' : '끔'}` });
-  else render();
 }
 
 function set(next: State): void {
@@ -101,20 +101,23 @@ function lensText(): string {
     case 'pairing':
       return ['Chris · 기기 등록', '', `등록 번호  ${st.code.slice(0, 3)} ${st.code.slice(3)}`, '', 'Mac에서:  npm run admin -- pair ' + st.code, st.note || `${Math.max(0, Math.round((st.expiresAt - Date.now()) / 1000))}초 안에 승인`, '두 번 = 새 번호'].join('\n');
     case 'idle':
-      return ['Chris', '', '누르기 = 말하기', '위로 쓸기 = 지난 답 보기', `아래로 쓸기 = 음성 읽기 ${speakOn ? '켬' : '끔'}`, '', st.note].join('\n');
+      return [`Chris · ${target ? targetTitle(target) : targetsSupported ? '대상 확인 전' : '기본 채널'}`, '', '누르기 = 말하기', '위로 쓸기 = 지난 답 보기', targetsSupported ? '아래로 쓸기 = 대화 대상 바꾸기' : '', '', st.note].join('\n');
+    case 'targets':
+      return (st.busy && !st.list.length ? ['대화 대상', '', st.note] : listLines(st.list, st.index, target?.alias ?? null, st.note)).join('\n');
     case 'listening':
       return ['Chris', '', st.hearing ? `● 듣는 중…  ${sec(st.startedAt)}초` : '마이크 준비 중…', '', '누르기 = 끝 · 두 번 = 취소', `(최대 ${MAX_RECORD_MS / 1000}초)`].join('\n');
     case 'transcribing':
       return 'Chris\n\n인식 중…';
     case 'confirm': {
       const t = [...st.text].length > 150 ? [...st.text].slice(0, 150).join('') + '…' : st.text;
-      return ['보낼까요?', '', `“${t}”`, '', '누르기 = 전송 · 두 번 = 취소'].join('\n');
+      return ['보낼까요?', st.target ? `→ ${targetTitle(st.target)}` : '', `“${t}”`, st.note, '누르기 = 전송 · 두 번 = 취소'].join('\n');
     }
     case 'awaiting':
-      return ['Chris', '', `전송됨 · 답 기다리는 중 ${sec(st.since)}초`, st.note, '', '두 번 = 화면 닫기 (답은 위로 쓸기로 다시 보기)'].join('\n');
+      return ['Chris', st.target ? `→ ${targetTitle(st.target)}` : '', `전송됨 · 답 기다리는 중 ${sec(st.since)}초`, st.note, '', '두 번 = 화면 닫기 (답은 위로 쓸기로 다시 보기)'].join('\n');
     case 'reply': {
       const n = st.pages.length;
-      const head = `Chris 답${n > 1 ? ` ${st.page + 1}/${n}` : ''}${st.late ? ' (늦은 답)' : ''}${speaker.speaking ? ' · 읽는 중' : ''}`;
+      const from = st.source && st.source.kind === 'thread' ? ` · ${st.source.label}` : '';
+      const head = `Chris 답${from}${n > 1 ? ` ${st.page + 1}/${n}` : ''}${st.late ? ' (늦은 답)' : ''}${speaker.speaking ? ' · 읽는 중' : ''}`;
       const dbl = speaker.speaking ? '멈춤' : '읽기';
       const foot = n > 1 ? `위·아래 넘기기 · 누르기 닫기 · 두 번 ${dbl}` : `누르기 = 닫기 · 두 번 = ${dbl}`;
       return [head, st.pages[st.page] ?? '', '', foot].join('\n');
@@ -181,6 +184,8 @@ function errorText(e: unknown): string {
     transcript_expired: '시간이 지남 — 다시 말해 주세요',
     audio_too_short: '너무 짧음 — 다시 말해 주세요',
     too_many_pairings: '등록 대기 너무 많음 — 5분 후',
+    switch_blocked_pending: '답을 기다리는 중 — Chris 기본로만 바꿀 수 있음',
+    target_not_found: '목록에서 빠진 대상',
   };
   return m[code] ?? `오류 (${code})`;
 }
@@ -219,7 +224,7 @@ async function pollClaim(myGen: number): Promise<void> {
         token = data.device_token;
         await bridge?.setLocalStorage(K_TOKEN, token);
         log(`등록 완료 (기기 ${data.device_id})`);
-        set({ k: 'idle', note: '등록 완료' });
+        void idleWithTarget('등록 완료');
         return;
       }
     } catch (e) {
@@ -296,7 +301,19 @@ async function stopListening(): Promise<void> {
     if (gen !== myGen) return;
     log(`인식 ${data.stt_ms}ms rms ${data.max_rms} ${data.no_speech ? '말 없음' : `${[...data.text].length}자`}`);
     if (data.no_speech || !data.transcript_id) return set({ k: 'idle', note: '말씀을 듣지 못했습니다' });
-    set({ k: 'confirm', transcriptId: data.transcript_id, text: data.text });
+    // Ask the relay where this would go right now, so the confirm screen names the real target. If that
+    // check fails, keep the transcript and show the last known target: the relay re-checks it on send (409).
+    let t: Awaited<ReturnType<typeof loadTargets>> = null;
+    let note = '';
+    try {
+      t = await loadTargets();
+      note = t?.notice ?? '';
+    } catch (e) {
+      if (gen !== myGen || (await handleAuthError(e))) return;
+      note = `대상 확인 실패 (${e instanceof RelayError ? e.code : 'unknown'}) — 마지막 값`;
+    }
+    if (gen !== myGen) return;
+    set({ k: 'confirm', transcriptId: data.transcript_id, text: data.text, target: t ? t.current : target, note });
   } catch (e) {
     if (gen !== myGen || (await handleAuthError(e))) return;
     set({ k: 'error', message: errorText(e) });
@@ -306,12 +323,12 @@ async function stopListening(): Promise<void> {
 // ---- send and wait -----------------------------------------------------------------------------
 async function send(): Promise<void> {
   if (st.k !== 'confirm') return;
-  const { transcriptId } = st;
+  const { transcriptId, text, target: shown } = st;
   const key = uuid();
-  set({ k: 'awaiting', requestId: '', since: Date.now(), note: '' });
+  set({ k: 'awaiting', requestId: '', since: Date.now(), note: '', target: shown });
   const myGen = gen;
   try {
-    const { data } = await api.ask(token, transcriptId, key);
+    const { data } = await api.ask(token, transcriptId, key, shown?.alias);
     if (gen !== myGen) return;
     await bridge?.setLocalStorage(K_LAST, data.request_id);
     log(`전송 ${data.request_id.slice(0, 8)} ${data.status}`);
@@ -323,6 +340,15 @@ async function send(): Promise<void> {
     void poll(myGen, data.request_id);
   } catch (e) {
     if (gen !== myGen || (await handleAuthError(e))) return;
+    // The target changed between the confirm screen and the send (TF archived, switched elsewhere):
+    // nothing was sent. Show the confirm screen again with the real target; never send it silently.
+    if (e instanceof RelayError && (e.code === 'target_mismatch' || e.code === 'target_unavailable')) {
+      const cur = e.data.target as TargetView | undefined;
+      if (cur) target = cur;
+      const notice = typeof e.data.notice === 'string' ? e.data.notice : '대상이 바뀜';
+      log(`전송 안 함 ${e.code} → ${cur?.alias ?? '?'}`);
+      return set({ k: 'confirm', transcriptId, text, target: cur ?? null, note: `${notice} — 확인 후 누르기` });
+    }
     set({ k: 'error', message: errorText(e) });
   }
 }
@@ -351,13 +377,11 @@ async function poll(myGen: number, id: string): Promise<void> {
   }
 }
 
-/** auto = a reply that just arrived (read aloud if on); false = looking at the last one again (read on double). */
-function showReply(v: AskView, auto = true): void {
-  log(`답 ${v.status} ${v.reply_available ? `${[...v.reply].length}자` : '(본문 없음)'}`);
+/** Reading aloud is only on request (두 번 on this screen), never automatic (owner decision 5). */
+function showReply(v: AskView): void {
+  log(`답 ${v.status} ${v.reply_available ? `${[...v.reply].length}자` : '(본문 없음)'}${v.target ? ` · ${v.target.alias}` : ''}`);
   if (v.reply_available) pendingDisplayed = v.request_id;
-  set({ k: 'reply', requestId: v.request_id, text: v.reply_available ? v.reply : '', pages: paginate(v.reply, PAGE_CHARS), page: 0, late: v.late_reply });
-  // Status lines (timeout, failure) are not read: the lens shows them, and sound in a meeting costs more.
-  if (auto && speakOn && v.reply_available) readAloud(v.reply);
+  set({ k: 'reply', requestId: v.request_id, text: v.reply_available ? v.reply : '', pages: paginate(v.reply, PAGE_CHARS), page: 0, late: v.late_reply, source: v.target ?? null });
 }
 
 async function showLast(): Promise<void> {
@@ -366,13 +390,79 @@ async function showLast(): Promise<void> {
   try {
     const { data } = await api.askGet(token, id, 0);
     if (!data.done) {
-      set({ k: 'awaiting', requestId: id, since: Date.now(), note: '이전 질문 답 기다리는 중' });
+      set({ k: 'awaiting', requestId: id, since: Date.now(), note: '이전 질문 답 기다리는 중', target: data.target ?? null });
       return void poll(gen, id);
     }
-    showReply(data, false);
+    showReply(data);
   } catch (e) {
     if (await handleAuthError(e)) return;
     set({ k: 'idle', note: e instanceof RelayError && e.code === 'not_found' ? '지난 답이 서버에 없음' : errorText(e) });
+  }
+}
+
+// ---- conversation targets (docs/multi-target.md) ---------------------------------------------------
+
+/** GET /v1/targets. null = this relay has no targets (pre-0.5); errors other than that propagate. */
+async function loadTargets(): Promise<{ current: TargetView; targets: TargetItem[]; notice: string | null } | null> {
+  if (!targetsSupported) return null;
+  try {
+    const { data } = await api.targets(token);
+    target = data.current;
+    if (data.notice) log(`대상 알림: ${data.notice}`);
+    return data;
+  } catch (e) {
+    if (e instanceof RelayError && e.status === 404 && e.code === 'not_found') {
+      targetsSupported = false;
+      target = null;
+      log('이 중계 서버는 대화 대상을 지원하지 않음 (Chris 기본만)');
+      return null;
+    }
+    throw e;
+  }
+}
+
+async function openTargets(): Promise<void> {
+  set({ k: 'targets', list: [], index: 0, note: '불러오는 중…', busy: true });
+  const myGen = gen;
+  try {
+    const data = await loadTargets();
+    if (gen !== myGen) return;
+    if (!data) return set({ k: 'idle', note: '이 중계 서버는 대상 바꾸기를 지원하지 않음' });
+    set({ k: 'targets', list: data.targets, index: initialIndex(data.targets, data.current.alias), note: data.notice ?? '', busy: false });
+  } catch (e) {
+    if (gen !== myGen || (await handleAuthError(e))) return;
+    set({ k: 'idle', note: errorText(e) });
+  }
+}
+
+async function chooseTarget(): Promise<void> {
+  if (st.k !== 'targets' || st.busy) return;
+  const item = st.list[st.index];
+  if (!item) return;
+  if (item.alias === target?.alias) return set({ k: 'idle', note: `대상 그대로: ${item.label}` });
+  st.busy = true;
+  st.note = '바꾸는 중…';
+  render();
+  const myGen = gen;
+  try {
+    const { data } = await api.selectTarget(token, item.alias);
+    if (gen !== myGen) return;
+    target = data.current;
+    log(`대상 → ${data.current.alias}`);
+    set({ k: 'idle', note: `대상: ${targetTitle(data.current)}` });
+  } catch (e) {
+    if (gen !== myGen || (await handleAuthError(e))) return;
+    if (st.k !== 'targets') return;
+    const cur = e instanceof RelayError ? (e.data.current as TargetView | undefined) : undefined;
+    if (cur) target = cur;
+    st.busy = false;
+    if (e instanceof RelayError && e.code === 'target_unavailable') {
+      const reason = typeof e.data.reason === 'string' ? e.data.reason : null;
+      st.list[st.index] = { ...item, available: false, reason };
+      st.note = `${item.label}: ${reasonText(reason)}`;
+    } else st.note = errorText(e);
+    log(`대상 바꾸기 실패 ${e instanceof RelayError ? e.code : String(e)}`);
+    render();
   }
 }
 
@@ -388,7 +478,19 @@ function onInput(i: Input): void {
     case 'idle':
       if (i === 'click') void startListening();
       else if (i === 'up') void showLast();
-      else if (i === 'down') setSpeakOn(!speakOn);
+      else if (i === 'down') {
+        if (targetsSupported) void openTargets();
+        else set({ k: 'idle', note: '이 중계 서버는 대상 바꾸기를 지원하지 않음' });
+      }
+      return;
+    case 'targets':
+      if (i === 'click') void chooseTarget();
+      else if (i === 'double') set({ k: 'idle', note: '대상 그대로' });
+      else if (!st.busy && st.list.length) {
+        st.index = moveIndex(st.index, i === 'down' ? 1 : -1, st.list.length);
+        st.note = '';
+        render();
+      }
       return;
     case 'listening':
       if (i === 'click') void stopListening();
@@ -404,7 +506,7 @@ function onInput(i: Input): void {
     case 'reply':
       if (i === 'click') set({ k: 'idle', note: '' });
       else if (i === 'double') {
-        // Stop, or read this reply from the start (even with reading off: an explicit ask).
+        // Stop, or read this reply from the start (the only way to read aloud).
         if (speaker.speaking) speaker.stop();
         else if (!st.text) log('읽을 답 없음');
         else if (!readAloud(st.text)) log('읽기 불가');
@@ -463,7 +565,6 @@ function onHubEvent(ev: EvenHubEvent): void {
 for (const [id, i] of [['b-click', 'click'], ['b-double', 'double'], ['b-up', 'up'], ['b-down', 'down']] as const) {
   $(id).addEventListener('click', () => onInput(i));
 }
-$('b-speak').addEventListener('click', () => setSpeakOn(!speakOn));
 $('b-playback').addEventListener('click', () => setPlayback(!speaker.forcePlayback));
 audioSession()?.addEventListener('statechange', () => log(`오디오 상태 ${sessionInfo()}`));
 $('b-unpair').addEventListener('click', async () => {
@@ -487,13 +588,26 @@ async function main(): Promise<void> {
   // A WebView reload (dev server, re-scan) finds the startup page already there → "invalid"; rebuild it instead.
   if (result === StartUpPageCreateResult.invalid) pageReady = await bridge.rebuildPageContainer(new RebuildPageContainer(page())).catch(() => false);
   log(`화면 생성 → ${result}${result === StartUpPageCreateResult.invalid ? ` (다시 만들기 ${pageReady})` : ''}`);
-  speakOn = (await bridge.getLocalStorage(K_SPEAK).catch(() => '')) === '1';
-  $('b-speak').textContent = `음성 읽기: ${speakOn ? '켬' : '끔'}`;
+  if (await bridge.getLocalStorage(K_SPEAK_OLD).catch(() => '')) void bridge.setLocalStorage(K_SPEAK_OLD, '').catch(() => false);
   setPlayback((await bridge.getLocalStorage(K_PLAYBACK).catch(() => '')) === '1', false);
-  log(`음성 읽기 ${speakOn ? '켬' : '끔'} (설정) · playback 고정 ${speaker.forcePlayback ? '켬' : '끔'} · 오디오 ${sessionInfo()}`);
+  log(`읽기는 답 화면 두 번으로만 · playback 고정 ${speaker.forcePlayback ? '켬' : '끔'} · 오디오 ${sessionInfo()}`);
   token = (await bridge.getLocalStorage(K_TOKEN).catch(() => '')) || '';
   if (!token) return void startPairing();
-  set({ k: 'idle', note: '' });
+  await idleWithTarget('');
+}
+
+/** Idle after start/pairing: ask the relay for this device's current target (last used, else Chris 기본). */
+async function idleWithTarget(note: string): Promise<void> {
+  set({ k: 'idle', note });
+  const myGen = gen;
+  try {
+    const t = await loadTargets();
+    if (gen !== myGen || st.k !== 'idle') return;
+    set({ k: 'idle', note: t?.notice ?? note });
+  } catch (e) {
+    if (gen !== myGen || (await handleAuthError(e))) return;
+    if (st.k === 'idle') set({ k: 'idle', note: `대상 확인 실패: ${errorText(e)}` });
+  }
 }
 
 main().catch((e) => log(`시작 오류 ${String(e)}`));

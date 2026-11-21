@@ -31,7 +31,7 @@ A small relay that lets you talk to an existing Discord-based AI assistant sessi
 | P0 | 인증된 요청 → 중계 봇 게시 → 기존 세션의 답 회수 (모의시험 AT-01~15, 실연결 AT-16~22) | PASS |
 | P1 경로 S | iPhone Siri 단축어 → `POST /v1/ask` → 답을 Siri가 읽음 | 동작 |
 | P1 G2 앱 | 기기 등록 → 안경 마이크 녹음 → Mac 인식 → 확인 후 전송 → 답을 렌즈에 페이지로 표시 | 실기기 왕복 PASS (Even Hub Private build) |
-| 답 음성 읽기 | 답을 iPhone(스피커·이어폰)으로 읽기, 켬/끔 ([docs/p1/tts-design.md](docs/p1/tts-design.md)) | 스파이크 PASS(안경 입력·잠금 상태에서 시작, 읽은 뒤 마이크 정상). 0.4.1: 끔 상태 두 번 누르기 읽기 확인, 나머지 인수(자동 읽기·잠금·무음 스위치) 미실시. 이어폰 연결 중 스피커로 나올 수 있음 |
+| 답 음성 읽기 | 답을 iPhone(스피커·이어폰)으로 읽기. 0.5부터 켬/끔 없이 답 화면 두 번으로만 ([docs/p1/tts-design.md](docs/p1/tts-design.md)) | 스파이크 PASS(안경 입력·잠금 상태에서 시작, 읽은 뒤 마이크 정상). 0.4.1: 끔 상태 두 번 누르기 읽기 확인, 나머지 인수(자동 읽기·잠금·무음 스위치) 미실시. 이어폰 연결 중 스피커로 나올 수 있음 |
 | P1 인수시험 | AT-23(구간 지연)·AT-24(5분 잠금 복귀) 정식 실행 | 미실시 |
 
 G2에서 음성 인식과 게시는 각각 1초 안팎, 비서 답은 10초 안팎, 답 → 렌즈는 1초 안이다. 지연의 대부분은 비서가 답을 만드는 시간이다. 자세한 기록: [docs/p1/device-test-plan.md](docs/p1/device-test-plan.md), [docs/test-report.md](docs/test-report.md).
@@ -92,8 +92,9 @@ echo 'VITE_RELAY_ORIGIN=https://<mac>.<tailnet>.ts.net:8443' > .env.local
 - **설치형**: `npm run pack` → `app/build/g2-chris.ehpk` → `npx evenhub login`(한 번) → `npx evenhub create …`(처음) / `npx evenhub upload … -m "…"`(이후) → Even 앱 Me → Apps → Private builds → Install
 - 설치형 앱의 WebView origin은 `http://127.0.0.1:<실행마다 바뀌는 포트>`라서, relay는 이 루프백 origin만 포트 와일드카드로 허용한다(`data/allowed-origins.txt`에 `http://127.0.0.1:*`).
 - **첫 실행**: 렌즈에 6자리 번호 → Mac에서 `npm run admin -- pair <번호>` (5분 안)
-- **사용**: 누르기 → “● 듣는 중”에 말하기 → 누르기 → “보낼까요?”에서 누르기(전송)/두 번(취소) → 답은 위·아래로 쓸어 페이지 넘김
-- **음성 읽기**: 첫 화면에서 아래로 쓸기(또는 휴대폰 화면 버튼)로 켬/끔, 기본 꺼짐. 켜 두면 새 답을 iPhone 음성(`speechSynthesis`)으로 끝까지 읽는다. 답 화면에서 두 번 = 멈춤/처음부터 다시, 누르기 = 닫기(읽기도 멈춤). 지난 답 다시 보기(위로 쓸기)는 자동으로 읽지 않는다. G2에는 스피커가 없어 소리는 iPhone 스피커나 연결된 이어폰으로 나오고, 경로는 iOS·Even 앱이 정한다.
+- **사용**: 누르기 → “● 듣는 중”에 말하기 → 누르기 → “보낼까요?”(보낼 대상 표시)에서 누르기(전송)/두 번(취소) → 답은 위·아래로 쓸어 페이지 넘김
+- **대화 대상 (0.5, 중계 서버 다중 대상 버전 필요)**: 첫 화면 제목에 지금 대상(예: `Chris · 예시 TF · TF-2099-001`). 아래로 쓸기 = 대상 목록 → 위·아래로 고르기 → 누르기 선택 / 두 번 취소. ✓ 지금 대상, ✕ 쓸 수 없음(보관·잠김 등, 커서를 올리면 이유). 대상은 기기별로 중계 서버에 저장된다. 보내기 직전에 대상이 바뀌었으면 보내지 않고 “보낼까요?” 화면을 새 대상으로 다시 보여 준다. 이전 중계 서버에서는 목록 없이 Chris 기본만 쓴다([docs/multi-target.md](docs/multi-target.md)).
+- **음성 읽기**: 0.5부터 켬/끔 설정은 없다. 답 화면에서 두 번 = iPhone 음성(`speechSynthesis`)으로 처음부터 읽기/멈춤, 누르기 = 닫기(읽기도 멈춤). 새 답도 자동으로 읽지 않는다. G2에는 스피커가 없어 소리는 iPhone 스피커나 연결된 이어폰으로 나오고, 경로는 iOS·Even 앱이 정한다.
   - 휴대폰 화면 **“오디오 playback 고정”**(기본 끔): 읽는 동안만 Web Audio Session을 `playback`으로 요청한다. 이어폰 연결 중 스피커로 나올 때 시험용이며, 다른 앱 음악이 멈출 수 있다. 읽을 때마다 휴대폰 로그에 녹음 끝 후 경과·오디오 상태를 남긴다([docs/p1/tts-design.md §9](docs/p1/tts-design.md)).
 
 ## API 요약

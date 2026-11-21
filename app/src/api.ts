@@ -1,15 +1,19 @@
 // Relay client (docs/p1/P1-design.md §4). The device token comes from pairing and lives in Even app
 // storage; nothing secret is bundled.
+import type { TargetItem, TargetView } from './targets.ts';
 
 export const RELAY = import.meta.env.VITE_RELAY_ORIGIN as string; // app/.env.local (untracked); vite.config.ts refuses to run without it
 
 export class RelayError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string) {
+  /** Error body (e.g. 409 target_* carries the current target and a notice). */
+  data: Record<string, unknown>;
+  constructor(status: number, code: string, data: Record<string, unknown> = {}) {
     super(code);
     this.status = status;
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -44,7 +48,7 @@ async function call<T>(path: string, o: { method?: string; token?: string; json?
     clearTimeout(timer);
   }
   const data = (await res.json().catch(() => ({}))) as T & { error_code?: string };
-  if (res.status >= 400) throw new RelayError(res.status, data.error_code ?? `http_${res.status}`);
+  if (res.status >= 400) throw new RelayError(res.status, data.error_code ?? `http_${res.status}`, data as Record<string, unknown>);
   return { status: res.status, data };
 }
 
@@ -70,6 +74,14 @@ export interface AskView {
   reply: string;
   late_reply: boolean;
   error_code: string | null;
+  /** Where the question went (relay with multi-target; absent on older relays). */
+  target?: TargetView;
+}
+export interface TargetsView {
+  current: TargetView;
+  targets: TargetItem[];
+  /** Set once when a stored target became unusable and the relay moved the device back to Chris. */
+  notice: string | null;
 }
 
 export const api = {
@@ -77,8 +89,11 @@ export const api = {
   pairingClaim: (pairing_id: string, claim_secret: string) =>
     call<{ status: 'pending' | 'approved'; device_id?: string; device_token?: string }>('/v1/pairing/claim', { json: { pairing_id, claim_secret } }),
   transcribe: (token: string, pcm: Uint8Array<ArrayBuffer>) => call<Transcript>('/v1/transcriptions', { token, body: pcm, timeoutMs: 90_000 }),
-  ask: (token: string, transcriptId: string, key: string) =>
-    call<AskView>('/v1/ask', { token, json: { transcript_id: transcriptId, wait_seconds: 25 }, headers: { 'idempotency-key': key }, timeoutMs: 40_000 }),
+  /** target = the alias the confirm screen showed; the relay refuses (409) rather than send elsewhere. */
+  ask: (token: string, transcriptId: string, key: string, target?: string) =>
+    call<AskView>('/v1/ask', { token, json: { transcript_id: transcriptId, wait_seconds: 25, ...(target ? { target } : {}) }, headers: { 'idempotency-key': key }, timeoutMs: 40_000 }),
+  targets: (token: string) => call<TargetsView>('/v1/targets', { method: 'GET', token }),
+  selectTarget: (token: string, target: string) => call<{ current: TargetView }>('/v1/targets/select', { token, json: { target } }),
   displayed: (token: string, id: string, sinceSpeechEndMs?: number) =>
     call<{ recorded: boolean }>(`/v1/ask/${id}/displayed`, { token, json: { page: 1, ...(sinceSpeechEndMs !== undefined ? { since_speech_end_ms: sinceSpeechEndMs } : {}) } }),
   askGet: (token: string, id: string, wait = 25) => call<AskView>(`/v1/ask/${id}?wait=${wait}`, { method: 'GET', token, timeoutMs: (wait + 15) * 1000 }),

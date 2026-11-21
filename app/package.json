@@ -1,9 +1,9 @@
 {
   "name": "g2-relay-app",
   "private": true,
-  "version": "0.4.1",
+  "version": "0.5.0",
   "type": "module",
-  "description": "P1 Even Hub app (G2/R1): voice question to Chris via the relay (P1-05). spike.html = P1-01 device spike.",
+  "description": "Even Hub app (G2/R1): voice question to Chris via the relay, in the Chris channel or a TF thread (0.5, docs/multi-target.md). spike.html = P1-01 device spike.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p . && vite build",

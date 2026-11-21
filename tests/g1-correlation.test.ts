@@ -77,7 +77,7 @@ describe('AT-11 오응답 회수 방지 (FR-05)', () => {
   it('pure correlate(): display names/timing play no role', () => {
     const ctx = {
       guildId: 'g',
-      channelId: 'c',
+      isTargetChannel: (c: string) => c === 'c',
       chrisBotId: 'chris',
       relayBotId: 'relay',
       requestByDiscordMessage: (m: string) => (m === 'm1' ? { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' } : undefined),

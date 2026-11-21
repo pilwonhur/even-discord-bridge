@@ -5,13 +5,15 @@ import type { IncomingMessage } from './discord/types.ts';
 
 export interface CorrelationContext {
   guildId: string;
-  channelId: string;
+  /** A registered (enabled) target channel or thread. Messages anywhere else are ignored. */
+  isTargetChannel(channelId: string): boolean;
+  /** Every target is answered by Chris (owner decision 2026-11-21). */
   chrisBotId: string;
   relayBotId: string;
-  /** Request whose posted Discord message has this ID (same target channel only). */
-  requestByDiscordMessage(messageId: string): { id: string } | undefined;
-  /** Request with this request_id posted to this channel. */
-  requestById(id: string): { id: string } | undefined;
+  /** Request whose posted Discord message has this ID and was posted in this channel. */
+  requestByDiscordMessage(messageId: string, channelId: string): { id: string } | undefined;
+  /** Request with this request_id posted in this channel. A request ID quoted in another channel never matches. */
+  requestById(id: string, channelId: string): { id: string } | undefined;
 }
 
 export type Correlation =
@@ -22,16 +24,18 @@ export type Correlation =
 const UUID_G = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
 export function correlate(m: IncomingMessage, ctx: CorrelationContext): Correlation {
-  if (m.channelId !== ctx.channelId || (m.guildId !== null && m.guildId !== ctx.guildId)) return { kind: 'ignore', reason: 'other_channel' };
+  if (!ctx.isTargetChannel(m.channelId) || (m.guildId !== null && m.guildId !== ctx.guildId)) return { kind: 'ignore', reason: 'other_channel' };
   // Loop prevention (FR-09): the relay's own posts are never treated as input.
   if (m.authorId === ctx.relayBotId) return { kind: 'ignore', reason: 'self_author' };
   // Only the actual Chris bot ID counts, regardless of display name.
   if (m.authorId !== ctx.chrisBotId) return { kind: 'ignore', reason: 'non_target_author' };
 
-  const refReq = m.referenceMessageId ? ctx.requestByDiscordMessage(m.referenceMessageId) : undefined;
+  // Only a same-channel reply identifies a request; a forward is a copy (maybe from another channel).
+  const isReply = (m.referenceKind === undefined || m.referenceKind === 'reply') && (m.referenceChannelId == null || m.referenceChannelId === m.channelId);
+  const refReq = m.referenceMessageId && isReply ? ctx.requestByDiscordMessage(m.referenceMessageId, m.channelId) : undefined;
   const textIds = new Set<string>();
   for (const raw of m.content.match(UUID_G) ?? []) {
-    const r = ctx.requestById(raw.toLowerCase());
+    const r = ctx.requestById(raw.toLowerCase(), m.channelId);
     if (r) textIds.add(r.id);
   }
 

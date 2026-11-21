@@ -5,10 +5,12 @@ import type { RelayConfig } from './config.ts';
 import { correlate } from './correlation.ts';
 import type { Correlation } from './correlation.ts';
 import { SendError } from './discord/types.ts';
-import type { DiscordAdapter, IncomingMessage } from './discord/types.ts';
+import type { DiscordAdapter, IncomingMessage, TargetCheck } from './discord/types.ts';
 import type { Logger } from './log.ts';
 import { BusyError, IN_FLIGHT, Store } from './store/store.ts';
 import type { RequestRow, RequestStatus } from './store/store.ts';
+import { viewOf } from './targets.ts';
+import type { Target, Targets, TargetView } from './targets.ts';
 import { isTemplateName, renderRequest, requestMarker } from './templates.ts';
 import type { TemplateName } from './templates.ts';
 import { cleanReply, renderVoiceRequest, statusMessage } from './voice.ts';
@@ -23,6 +25,8 @@ export interface ServiceDeps {
   newId?: () => string;
   /** Sweep interval for timeouts; 0 disables the timer (tests call sweep()). */
   sweepIntervalMs?: number;
+  /** tf_auto re-discovery interval (default 5 min); 0 disables the timer. */
+  discoveryIntervalMs?: number;
 }
 
 export type SubmitResult =
@@ -68,10 +72,28 @@ export interface AskView {
   reply: string;
   late_reply: boolean;
   error_code: string | null;
+  /** Where the question went (pinned at acceptance): the source label for the reply. */
+  target: TargetView;
 }
+
+/** The device's current target as the relay will use it. `notice`: the stored one was dropped just now. */
+export interface CurrentTarget {
+  target: Target;
+  notice: string | null;
+}
+
+export type SelectResult = { ok: true; target: Target } | { ok: false; code: 'target_not_found' | 'switch_blocked_pending' | 'target_unavailable'; reason?: string };
+
+/** Requests that block switching to another target (FR-03 v1). delivery_unknown can last until an operator
+ *  decides, so it does not lock the device to a target; going back to the default is always allowed. */
+const SWITCH_BLOCKING: readonly RequestStatus[] = ['accepted', 'sending', 'awaiting_reply'];
 
 const MAX_429_RETRIES = 5;
 const CATCHUP_LIMIT = 100;
+/** The glasses list (GET /v1/targets) re-discovers TFs when the last discovery is older than this. */
+const DISCOVERY_STALE_MS = 60_000;
+/** While no discovery has succeeded yet, a stored TF selection retries at most this often. */
+const DISCOVERY_RETRY_MS = 5_000;
 const RECOVERY_SCAN_LIMIT = 50;
 
 export function bodyHash(target: string, template: string): string {
@@ -93,10 +115,20 @@ export class RelayService {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly newId: () => string;
   private readonly sweepIntervalMs: number;
+  private readonly targets: Targets;
+  /** Last Discord check per target alias (startup/reconnect, selection, before thread sends). */
+  private readonly targetStatus = new Map<string, TargetCheck>();
   private readinessProblems: string[] = ['not_started'];
   private pending = new Set<Promise<unknown>>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly discoveryIntervalMs: number;
+  private discoveryTimer: ReturnType<typeof setInterval> | null = null;
+  private discovering: Promise<void> | null = null;
+  /** Time of the last successful tf_auto discovery (null: none yet since start). */
+  private discoveredAt: number | null = null;
+  private discoveryTriedAt: number | null = null;
   private stopped = false;
+  private started = false;
   private waitsAborted = false;
 
   constructor(d: ServiceDeps) {
@@ -108,6 +140,8 @@ export class RelayService {
     this.sleep = d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.newId = d.newId ?? randomUUID;
     this.sweepIntervalMs = d.sweepIntervalMs ?? 1000;
+    this.discoveryIntervalMs = d.discoveryIntervalMs ?? 300_000;
+    this.targets = d.config.targets;
   }
 
   // ---- lifecycle ------------------------------------------------------------
@@ -116,18 +150,27 @@ export class RelayService {
     const r = await this.adapter.checkReadiness();
     this.readinessProblems = r.problems;
     if (!r.ready) this.log.warn('readiness_failed', { problems: r.problems });
+    await this.discoverTargets({ check: false });
+    await this.refreshTargets();
     await this.adapter.start({
       onMessage: (m) => this.handleMessage(m),
       onConnected: () => {
         this.log.info('discord_connected');
         this.track(this.catchUp());
+        // A check that failed at boot (network not up yet) gets another chance once Discord is reachable.
+        if (this.started) this.track(this.discoverTargets({ check: false }).then(() => this.refreshTargets()));
       },
       onDisconnected: (reason) => this.log.warn('discord_disconnected', { reason }),
     });
+    this.started = true;
     this.recoverOnStart();
     if (this.sweepIntervalMs > 0) {
       this.sweepTimer = setInterval(() => this.sweep(), this.sweepIntervalMs);
       this.sweepTimer.unref();
+    }
+    if (this.targets.autoParentId && this.discoveryIntervalMs > 0) {
+      this.discoveryTimer = setInterval(() => this.track(this.discoverTargets()), this.discoveryIntervalMs);
+      this.discoveryTimer.unref();
     }
     this.log.info('relay_started', { mode: this.cfg.mode, ready: this.isReady() });
   }
@@ -135,17 +178,149 @@ export class RelayService {
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
+    if (this.discoveryTimer) clearInterval(this.discoveryTimer);
     await this.idle();
     await this.adapter.stop();
     this.log.info('relay_stopped');
   }
 
+  /** Target-independent readiness (token, intents, Chris membership, gateway). Each target is checked on its own,
+   *  so one unavailable TF never blocks the others. */
   isReady(): boolean {
     return this.readinessProblems.length === 0 && this.adapter.isConnected();
   }
 
+  /** /healthz `ready` also needs the default (Chris) target, as before the registry. */
   readiness(): { ready: boolean; problems: string[]; connected: boolean } {
-    return { ready: this.isReady(), problems: [...this.readinessProblems], connected: this.adapter.isConnected() };
+    const targetProblems = this.targets
+      .enabled()
+      .map((t) => [t, this.targetStatus.get(t.alias)] as const)
+      .filter(([, c]) => !c || !c.ok)
+      .map(([t, c]) => `target_${t.alias}:${c && !c.ok ? c.reason : 'unchecked'}`);
+    const defaultOk = this.targetStatus.get(this.targets.defaultAlias)?.ok === true;
+    return { ready: this.isReady() && defaultOk, problems: [...this.readinessProblems, ...targetProblems], connected: this.adapter.isConnected() };
+  }
+
+  // ---- targets (multi-target FR-01..FR-03) ----------------------------------------
+
+  private async refreshTargets(): Promise<void> {
+    for (const t of this.targets.enabled()) {
+      const c = await this.checkTarget(t, 'full');
+      if (!c.ok) this.log.warn('target_unavailable', { target: t.alias, reason: c.reason, definitive: c.definitive });
+    }
+  }
+
+  /**
+   * tf_auto (owner decision 9): TF threads under the approved parent that the relay bot has joined become
+   * targets. A failed discovery keeps the previous list. New TFs get a full check so the list shows
+   * whether they are usable; TFs that dropped out (archived, closed, relay removed) lose their status.
+   */
+  async discoverTargets(o: { check?: boolean } = {}): Promise<void> {
+    const parent = this.targets.autoParentId;
+    if (!parent || this.stopped) return;
+    if (this.discovering) return this.discovering;
+    this.discovering = (async () => {
+      this.discoveryTriedAt = this.now();
+      let r: Awaited<ReturnType<DiscordAdapter['discoverThreads']>>;
+      try {
+        r = await this.adapter.discoverThreads(parent);
+      } catch (e) {
+        r = { ok: false, reason: `discovery_error_${(e as Error).name}` };
+      }
+      if (!r.ok) {
+        this.log.warn('tf_discovery_failed', { reason: r.reason });
+        return;
+      }
+      this.discoveredAt = this.now();
+      const { added, removed } = this.targets.setDiscovered(r.threads);
+      for (const a of removed) this.targetStatus.delete(a);
+      if (added.length || removed.length) this.log.info('tf_discovery_changed', { added, removed });
+      if (o.check !== false) {
+        for (const a of added) {
+          const t = this.targets.get(a);
+          if (!t) continue;
+          const c = await this.checkTarget(t, 'full');
+          if (!c.ok) this.log.warn('target_unavailable', { target: t.alias, reason: c.reason, definitive: c.definitive });
+        }
+      }
+    })().finally(() => (this.discovering = null));
+    return this.discovering;
+  }
+
+  /** Before showing the glasses list: re-discover if the last discovery is stale. */
+  async refreshListIfStale(): Promise<void> {
+    if (!this.targets.autoParentId) return;
+    if (this.discoveredAt === null || this.now() - this.discoveredAt >= DISCOVERY_STALE_MS) await this.discoverTargets();
+  }
+
+  private async checkTarget(t: Target, depth: 'state' | 'full'): Promise<TargetCheck> {
+    let c: TargetCheck;
+    try {
+      c = await this.adapter.checkTarget(t, depth);
+    } catch (e) {
+      c = { ok: false, reason: `check_error_${(e as Error).name}`, definitive: false };
+    }
+    this.targetStatus.set(t.alias, c);
+    return c;
+  }
+
+  /** Enabled targets with their last known availability (no Discord IDs). */
+  listTargets(): (TargetView & { available: boolean; reason: string | null })[] {
+    return this.targets.enabled().map((t) => {
+      const c = this.targetStatus.get(t.alias);
+      return { ...viewOf(t), available: c?.ok === true, reason: c && !c.ok ? c.reason : c ? null : 'unchecked' };
+    });
+  }
+
+  get defaultTarget(): Target {
+    return this.targets.default;
+  }
+
+  /**
+   * The device's current target ("last opened", default Chris). A stored target that is no longer usable —
+   * removed or disabled in the registry, re-pointed (version change), or definitively unavailable on
+   * Discord (archived/locked TF, access lost) — is dropped back to the default WITH a notice for the
+   * glasses: never a silent switch (FR-04). `fresh`: re-check a thread on Discord first.
+   */
+  async currentTarget(principalId: string, o: { fresh?: boolean } = {}): Promise<CurrentTarget> {
+    const row = this.store.deviceTarget(principalId);
+    const def = this.targets.default;
+    if (!row || row.target_alias === def.alias) return { target: def, notice: null };
+    let t = this.targets.get(row.target_alias);
+    // A discovered TF is not known until discovery has run once (e.g. Discord unreachable at boot): try again,
+    // and if discovery still fails, use the default for now without dropping the stored selection.
+    if (!t && this.targets.autoParentId && this.discoveredAt === null) {
+      if (this.discoveryTriedAt === null || this.now() - this.discoveryTriedAt >= DISCOVERY_RETRY_MS) await this.discoverTargets();
+      t = this.targets.get(row.target_alias);
+      if (!t && this.discoveredAt === null) return { target: def, notice: `${row.target_alias.toUpperCase()} 확인 불가 → ${def.label}` };
+    }
+    const label = this.targets.lookup(row.target_alias)?.label ?? (/^tf-\d{4}-\d{3}$/.test(row.target_alias) ? row.target_alias.toUpperCase() : row.target_alias);
+    let reason: string | null = null;
+    if (!t) reason = 'removed';
+    else if (t.version !== row.target_version) reason = 'changed';
+    else if (t.alias !== def.alias) {
+      const c = o.fresh && t.kind === 'thread' ? await this.checkTarget(t, 'state') : this.targetStatus.get(t.alias);
+      if (c && !c.ok && c.definitive) reason = c.reason;
+    }
+    if (!reason) return { target: t!, notice: null };
+    this.store.setDeviceTarget(principalId, def.alias, def.version, this.now());
+    this.log.warn('target_reverted', { principal_id: principalId, target: row.target_alias, reason });
+    return { target: def, notice: `${label} 사용 불가 → ${def.label}` };
+  }
+
+  /** FR-02: switch the device's target. Unknown/disabled/unavailable → refused, the current target stays. */
+  async selectTarget(principalId: string, alias: string): Promise<SelectResult> {
+    const t = this.targets.get(alias);
+    if (!t) return { ok: false, code: 'target_not_found' };
+    if (t.alias !== this.targets.defaultAlias) {
+      // Going back to the default is always allowed (recovery from a wrong switch, FR-04).
+      if (this.store.requestsOf(principalId, SWITCH_BLOCKING).length) return { ok: false, code: 'switch_blocked_pending' };
+      const c = await this.checkTarget(t, 'full');
+      if (!c.ok) return { ok: false, code: 'target_unavailable', reason: c.reason };
+    }
+    this.store.setDeviceTarget(principalId, t.alias, t.version, this.now());
+    this.log.info('target_selected', { principal_id: principalId, target: t.alias });
+    return { ok: true, target: t };
   }
 
   /** Resolves when all background dispatch/catch-up work has settled (tests). */
@@ -160,8 +335,10 @@ export class RelayService {
 
   // ---- API-facing -----------------------------------------------------------
 
-  submit(principalId: string, idempotencyKey: string, target: string, template: TemplateName): SubmitResult {
-    return this.submitCore(principalId, idempotencyKey, target, template, bodyHash(target, template), null, (id) =>
+  /** P0 fixed templates: always the default target. */
+  submit(principalId: string, idempotencyKey: string, template: TemplateName): SubmitResult {
+    const target = this.targets.default;
+    return this.submitCore(principalId, idempotencyKey, target, template, bodyHash(target.alias, template), null, (id) =>
       renderRequest({ requestId: id, principalId, chrisBotId: this.cfg.chrisBotId, template }),
     );
   }
@@ -170,9 +347,9 @@ export class RelayService {
    * P1 free text (already normalised by voice.ts). Without an Idempotency-Key, an identical
    * text from the same principal within DEDUP_WINDOW_MS returns the earlier request.
    */
-  submitText(principalId: string, idempotencyKey: string | null, target: string, text: string): SubmitResult {
+  submitText(principalId: string, idempotencyKey: string | null, target: Target, text: string): SubmitResult {
     const since = idempotencyKey ? null : this.now() - DEDUP_WINDOW_MS;
-    return this.submitCore(principalId, idempotencyKey ?? `auto-${randomUUID()}`, target, FREE_TEXT, textHash(target, text), since, (id) =>
+    return this.submitCore(principalId, idempotencyKey ?? `auto-${randomUUID()}`, target, FREE_TEXT, textHash(target.alias, text), since, (id) =>
       renderVoiceRequest({ requestId: id, principalId, chrisBotId: this.cfg.chrisBotId, text, ownerTitle: this.cfg.ownerTitle }),
     );
   }
@@ -180,7 +357,7 @@ export class RelayService {
   private submitCore(
     principalId: string,
     idempotencyKey: string,
-    target: string,
+    target: Target,
     template: string,
     hash: string,
     dedupSince: number | null,
@@ -192,6 +369,10 @@ export class RelayService {
     const dup = recent();
     if (dup) return { kind: 'replayed', request: dup };
     if (!this.isReady()) return { kind: 'not_ready', problems: this.readiness().problems };
+    // A target Discord definitively refused (e.g. the Chris channel without permission) is not ready either,
+    // as before the registry: refuse before anything is stored or posted.
+    const st = this.targetStatus.get(target.alias);
+    if (st && !st.ok && st.definitive) return { kind: 'not_ready', problems: [`target_${target.alias}:${st.reason}`] };
 
     const id = this.newId();
     const now = this.now();
@@ -207,8 +388,11 @@ export class RelayService {
             principal_id: principalId,
             idempotency_key: idempotencyKey,
             body_hash: hash,
-            target,
-            channel_id: this.cfg.channelId,
+            // FR-03: alias, channel and registry version are pinned here; dispatch, retries, recovery and
+            // reply matching use these, never the device's current selection.
+            target: target.alias,
+            channel_id: target.channelId,
+            target_version: target.version,
             template,
             rendered_text: render(id),
             nonce: id.replace(/-/g, '').slice(0, 25),
@@ -218,7 +402,7 @@ export class RelayService {
       });
     } catch (e) {
       if (e instanceof BusyError) {
-        const inflight = this.store.listByStatus(IN_FLIGHT).find((r) => r.target === target);
+        const inflight = this.store.listByStatus(IN_FLIGHT).find((r) => r.target === target.alias);
         // A concurrent duplicate (same principal + text, no key) lost the insert race: same request.
         if (dedupSince !== null && inflight && inflight.principal_id === principalId && inflight.body_hash === hash && inflight.created_at >= dedupSince) {
           return { kind: 'replayed', request: inflight };
@@ -228,7 +412,7 @@ export class RelayService {
       throw e;
     }
     if (request.id !== id) return request.body_hash === hash ? { kind: 'replayed', request } : { kind: 'idempotency_conflict' };
-    this.log.info('request_accepted', { request_id: id, template });
+    this.log.info('request_accepted', { request_id: id, template, target: target.alias });
     this.track(this.dispatch(id));
     return { kind: 'created', request };
   }
@@ -255,6 +439,7 @@ export class RelayService {
     if (!r || r.principal_id !== principalId) return undefined;
     const parts = this.store.parts(id).filter((p) => p.text);
     const text = parts.length ? cleanReply(parts.map((p) => p.text).join('\n'), r.id) : '';
+    const t = this.targets.lookup(r.target);
     return {
       request_id: r.id,
       status: r.status,
@@ -263,6 +448,7 @@ export class RelayService {
       reply: text || statusMessage(r.status, r.error_code) || 'Chris의 답에 표시할 내용이 없습니다. Discord에서 확인해 주세요.',
       late_reply: parts.some((p) => p.late === 1),
       error_code: r.error_code,
+      target: t ? viewOf(t) : { alias: r.target, label: r.target, kind: 'channel', tf_id: null },
     };
   }
 
@@ -301,6 +487,21 @@ export class RelayService {
   // ---- dispatch -------------------------------------------------------------
 
   private async dispatch(id: string): Promise<void> {
+    const r0 = this.store.get(id);
+    if (!r0 || r0.status !== 'accepted') return;
+    // The pinned channel must still be an approved target (an operator may have removed it before a
+    // restart re-dispatches). A thread is re-checked right before posting: a post in an archived
+    // thread would unarchive it (FR-05), so an archived/locked/left thread fails without posting.
+    const t = this.targets.byChannel(r0.channel_id);
+    const check: TargetCheck = !t ? { ok: false, reason: 'removed', definitive: true } : t.kind === 'thread' ? await this.checkTarget(t, 'state') : { ok: true };
+    if (!check.ok) {
+      if (this.store.transition(id, ['accepted'], 'failed', this.now(), { error_code: `target_${check.reason}` })) {
+        this.log.warn('request_failed', { request_id: id, code: `target_${check.reason}`, target: r0.target });
+      }
+      return;
+    }
+    // Stopped during the check: still "accepted" (never attempted), so a restart dispatches it once.
+    if (this.stopped) return;
     // Persist "sending" BEFORE touching the network: after a crash, "sending" means
     // "maybe posted" and is never blindly re-sent.
     if (!this.store.transition(id, ['accepted'], 'sending', this.now(), { send_started_at: this.now() })) return;
@@ -451,13 +652,16 @@ export class RelayService {
 
     const c = correlate(m, {
       guildId: this.cfg.guildId,
-      channelId: this.cfg.channelId,
+      isTargetChannel: (ch) => this.targets.byChannel(ch) !== undefined,
       chrisBotId: this.cfg.chrisBotId,
       relayBotId: this.cfg.relayBotId,
-      requestByDiscordMessage: (id) => this.store.getByDiscordMessage(id),
-      requestById: (id) => {
+      requestByDiscordMessage: (id, ch) => {
+        const r = this.store.getByDiscordMessage(id);
+        return r && r.channel_id === ch ? r : undefined;
+      },
+      requestById: (id, ch) => {
         const r = this.store.get(id);
-        return r && r.channel_id === this.cfg.channelId ? r : undefined;
+        return r && r.channel_id === ch ? r : undefined;
       },
     });
     this.applyCorrelation(m, c, now);

@@ -42,8 +42,15 @@ export function createApp(config: RelayConfig, o: AppOverrides = {}): App {
   const adapter =
     o.adapter ??
     (config.mode === 'live'
-      ? new RealDiscord({ token: config.discordBotToken, guildId: config.guildId, channelId: config.channelId, relayBotId: config.relayBotId, chrisBotId: config.chrisBotId, logger })
-      : new FakeDiscord({ guildId: config.guildId, channelId: config.channelId, relayBotId: config.relayBotId, chrisBotId: config.chrisBotId, chris: { mode: config.mockChrisMode, delayMs: 1500 } }));
+      ? new RealDiscord({ token: config.discordBotToken, guildId: config.guildId, isTargetChannel: (id) => config.targets.byChannel(id) !== undefined, relayBotId: config.relayBotId, chrisBotId: config.chrisBotId, logger })
+      : new FakeDiscord({
+          guildId: config.guildId,
+          channelId: config.channelId,
+          extraChannelIds: config.targets.enabled().map((t) => t.channelId),
+          relayBotId: config.relayBotId,
+          chrisBotId: config.chrisBotId,
+          chris: { mode: config.mockChrisMode, delayMs: 1500 },
+        }));
   const service = new RelayService({ config, store, adapter, logger, now: o.now, sleep: o.sleep, newId: o.newId, sweepIntervalMs: o.sweepIntervalMs });
   const principals: ConstructorParameters<typeof Authenticator>[0] = [{ principalId: config.principalId, token: config.clientToken, disabled: config.principalDisabled, scopes: ['template'] }];
   if (config.voiceToken) principals.push({ principalId: config.voicePrincipalId, token: config.voiceToken, disabled: config.voiceDisabled, scopes: ['free_text'] });

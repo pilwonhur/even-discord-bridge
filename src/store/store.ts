@@ -40,6 +40,15 @@ export interface RequestRow {
   first_reply_at: number | null;
   completed_at: number | null;
   timed_out_at: number | null;
+  /** Registry version of the pinned target (migration 3); null for older requests. */
+  target_version: string | null;
+}
+
+export interface DeviceTargetRow {
+  principal_id: string;
+  target_alias: string;
+  target_version: string;
+  updated_at: number;
 }
 
 export interface ReplyPartRow {
@@ -158,14 +167,17 @@ export class Store {
   }
 
   /** Inserts a new accepted request. Throws BusyError if the target already has one in flight. */
-  insertAccepted(r: Pick<RequestRow, 'id' | 'principal_id' | 'idempotency_key' | 'body_hash' | 'target' | 'channel_id' | 'template' | 'rendered_text' | 'nonce'>, now: number): RequestRow {
+  insertAccepted(
+    r: Pick<RequestRow, 'id' | 'principal_id' | 'idempotency_key' | 'body_hash' | 'target' | 'channel_id' | 'template' | 'rendered_text' | 'nonce'> & { target_version?: string | null },
+    now: number,
+  ): RequestRow {
     try {
       this.db
         .prepare(
-          `INSERT INTO requests (id, principal_id, idempotency_key, body_hash, target, channel_id, template, rendered_text, status, nonce, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, ?)`,
+          `INSERT INTO requests (id, principal_id, idempotency_key, body_hash, target, channel_id, template, rendered_text, status, nonce, created_at, updated_at, target_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, ?, ?)`,
         )
-        .run(r.id, r.principal_id, r.idempotency_key, r.body_hash, r.target, r.channel_id, r.template, r.rendered_text, r.nonce, now, now);
+        .run(r.id, r.principal_id, r.idempotency_key, r.body_hash, r.target, r.channel_id, r.template, r.rendered_text, r.nonce, now, now, r.target_version ?? null);
     } catch (e) {
       const msg = String((e as Error).message);
       if (msg.includes('requests.target') || msg.includes('requests_one_inflight')) throw new BusyError('target busy');
@@ -333,6 +345,31 @@ export class Store {
 
   transcript(id: string): TranscriptRow | undefined {
     return this.db.prepare('SELECT * FROM transcripts WHERE id = ?').get(id) as TranscriptRow | undefined;
+  }
+
+  // ---- device targets (multi-target FR-02) -----------------------------------------
+
+  deviceTarget(principalId: string): DeviceTargetRow | undefined {
+    return this.db.prepare('SELECT * FROM device_targets WHERE principal_id = ?').get(principalId) as DeviceTargetRow | undefined;
+  }
+
+  setDeviceTarget(principalId: string, alias: string, version: string, now: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO device_targets (principal_id, target_alias, target_version, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (principal_id) DO UPDATE SET target_alias = excluded.target_alias, target_version = excluded.target_version, updated_at = excluded.updated_at`,
+      )
+      .run(principalId, alias, version, now);
+  }
+
+  clearDeviceTarget(principalId: string): void {
+    this.db.prepare('DELETE FROM device_targets WHERE principal_id = ?').run(principalId);
+  }
+
+  /** This principal's requests in the given statuses (oldest first). */
+  requestsOf(principalId: string, statuses: readonly RequestStatus[]): RequestRow[] {
+    const q = `SELECT * FROM requests WHERE principal_id = ? AND status IN (${statuses.map(() => '?').join(',')}) ORDER BY created_at`;
+    return this.db.prepare(q).all(principalId, ...statuses) as unknown as RequestRow[];
   }
 
   // ---- retention ------------------------------------------------------------

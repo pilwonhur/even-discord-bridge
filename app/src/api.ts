@@ -1,5 +1,7 @@
 // Relay client (docs/p1/P1-design.md §4). The device token comes from pairing and lives in Even app
 // storage; nothing secret is bundled.
+import { HISTORY_MAX } from './history.ts';
+import type { RecentItem } from './history.ts';
 import type { TargetItem, TargetView } from './targets.ts';
 
 export const RELAY = import.meta.env.VITE_RELAY_ORIGIN as string; // app/.env.local (untracked); vite.config.ts refuses to run without it
@@ -96,5 +98,7 @@ export const api = {
   selectTarget: (token: string, target: string) => call<{ current: TargetView }>('/v1/targets/select', { token, json: { target } }),
   displayed: (token: string, id: string, sinceSpeechEndMs?: number) =>
     call<{ recorded: boolean }>(`/v1/ask/${id}/displayed`, { token, json: { page: 1, ...(sinceSpeechEndMs !== undefined ? { since_speech_end_ms: sinceSpeechEndMs } : {}) } }),
+  /** The device's last questions, newest first (relay 0.6+; older relays answer 404 not_found). */
+  recent: (token: string, limit = HISTORY_MAX) => call<{ items: RecentItem[] }>(`/v1/ask/recent?limit=${limit}`, { method: 'GET', token }),
   askGet: (token: string, id: string, wait = 25) => call<AskView>(`/v1/ask/${id}?wait=${wait}`, { method: 'GET', token, timeoutMs: (wait + 15) * 1000 }),
 };

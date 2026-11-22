@@ -20,6 +20,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage as HttpReq, Server, ServerResponse } from 'node:http';
 import type { Pairing } from '../devices.ts';
 import type { Logger } from '../log.ts';
+import { RECENT_MAX } from '../service.ts';
 import type { RelayService } from '../service.ts';
 import { viewOf } from '../targets.ts';
 import { isTemplateName } from '../templates.ts';
@@ -308,6 +309,16 @@ export function createApiServer(d: ApiDeps): Server {
         await d.service.waitWhileInFlight(r.request.id, wait * 1000, () => res.destroyed);
         status = r.kind === 'created' ? 201 : 200;
         return send(res, status, { ...d.service.askView(auth.principalId, r.request.id), replayed: r.kind === 'replayed' }, extra);
+      }
+
+      // G2 app history: this principal's newest questions (no reply text; open one with GET /v1/ask/{id}).
+      if (req.method === 'GET' && url.pathname === '/v1/ask/recent') {
+        if (!auth.scopes.includes('free_text') && !isDevice) throw new HttpError(403, 'scope_not_allowed');
+        const raw = url.searchParams.get('limit');
+        const limit = raw === null ? RECENT_MAX : Number(raw);
+        if (!Number.isInteger(limit) || limit < 1 || limit > RECENT_MAX) throw new HttpError(400, 'invalid_limit');
+        status = 200;
+        return send(res, 200, { items: d.service.recentAsks(auth.principalId, limit) }, extra);
       }
 
       const ask = /^\/v1\/ask\/([^/]+)$/.exec(url.pathname);

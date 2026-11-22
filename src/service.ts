@@ -13,7 +13,7 @@ import { viewOf } from './targets.ts';
 import type { Target, Targets, TargetView } from './targets.ts';
 import { isTemplateName, renderRequest, requestMarker } from './templates.ts';
 import type { TemplateName } from './templates.ts';
-import { cleanReply, renderVoiceRequest, statusMessage } from './voice.ts';
+import { cleanReply, renderVoiceRequest, statusMessage, voiceQuestion } from './voice.ts';
 
 export interface ServiceDeps {
   config: RelayConfig;
@@ -75,6 +75,22 @@ export interface AskView {
   /** Where the question went (pinned at acceptance): the source label for the reply. */
   target: TargetView;
 }
+
+/** One row of the G2 app's answer history (GET /v1/ask/recent). The reply itself comes from GET /v1/ask/{id}. */
+export interface RecentAsk {
+  request_id: string;
+  /** Acceptance time, epoch ms. */
+  created_at: number;
+  /** What was asked (the recognised sentence), or null once the relay's text retention cleared it. */
+  question: string | null;
+  status: RequestStatus;
+  done: boolean;
+  reply_available: boolean;
+  late_reply: boolean;
+  target: TargetView;
+}
+
+export const RECENT_MAX = 10;
 
 /** The device's current target as the relay will use it. `notice`: the stored one was dropped just now. */
 export interface CurrentTarget {
@@ -450,6 +466,24 @@ export class RelayService {
       error_code: r.error_code,
       target: t ? viewOf(t) : { alias: r.target, label: r.target, kind: 'channel', tf_id: null },
     };
+  }
+
+  /** This principal's newest requests (at most RECENT_MAX), newest first. Principal-scoped like askView. */
+  recentAsks(principalId: string, limit = RECENT_MAX): RecentAsk[] {
+    return this.store.recentOf(principalId, Math.min(RECENT_MAX, Math.max(1, limit))).map((r) => {
+      const parts = this.store.parts(r.id).filter((p) => p.text);
+      const t = this.targets.lookup(r.target);
+      return {
+        request_id: r.id,
+        created_at: r.created_at,
+        question: voiceQuestion(r.rendered_text),
+        status: r.status,
+        done: !IN_FLIGHT.includes(r.status),
+        reply_available: parts.length > 0 && cleanReply(parts.map((p) => p.text).join('\n'), r.id).length > 0,
+        late_reply: parts.some((p) => p.late === 1),
+        target: t ? viewOf(t) : { alias: r.target, label: r.target, kind: 'channel', tf_id: null },
+      };
+    });
   }
 
   /** Principal-scoped read. Returns undefined for unknown IDs and other principals' IDs alike. */

@@ -619,3 +619,61 @@ describe('tf_auto: TFs the relay bot was added to are listed automatically (owne
     }
   });
 });
+
+describe('answer history (G2 app 0.6, GET /v1/ask/recent)', () => {
+  const recent = (h: Harness, token: string | null, q = '') => call(h, `/v1/ask/recent${q}`, { method: 'GET', token });
+
+  it('newest first, at most 10, question and source only; one device cannot see another', async () => {
+    const h = await harness({ targets: REGISTRY, chris: 'request_id' });
+    try {
+      const a = await pairDevice(h);
+      const b = await pairDevice(h);
+      assert.deepEqual((await recent(h, a.token)).json, { items: [] });
+      const ids: string[] = [];
+      for (let i = 1; i <= 12; i++) {
+        if (i === 12) assert.equal((await select(h, a.token, 'tf-demo')).status, 200);
+        const r = await deviceAsk(h, a, `질문 ${i}`, i === 12 ? { target: 'tf-demo' } : {});
+        assert.equal(r.status, 201, `ask ${i}: ${JSON.stringify(r.json)}`);
+        ids.push(r.json.request_id);
+        await h.settle();
+        h.advance(61_000);
+      }
+      const l = await recent(h, a.token);
+      assert.equal(l.status, 200);
+      assert.equal(l.json.items.length, 10);
+      assert.deepEqual(l.json.items.map((x: any) => x.request_id), ids.slice(2).reverse());
+      const top = l.json.items[0];
+      assert.equal(top.question, '질문 12');
+      assert.equal(top.target.label, '예시 TF');
+      assert.equal(top.done, true);
+      assert.equal(top.reply_available, true);
+      assert.equal(typeof top.created_at, 'number');
+      assert.equal(l.json.items[1].target.alias, 'chris-primary');
+      assert.equal(top.reply, undefined, 'the list carries no reply text');
+      assert.doesNotMatch(JSON.stringify(l.json), /\d{17,20}/, 'no Discord IDs reach the client');
+      assert.deepEqual((await recent(h, a.token, '?limit=3')).json.items.map((x: any) => x.question), ['질문 12', '질문 11', '질문 10']);
+      assert.deepEqual((await recent(h, b.token)).json, { items: [] });
+      for (const q of ['?limit=0', '?limit=11', '?limit=x']) assert.equal((await recent(h, a.token, q)).json.error_code, 'invalid_limit');
+      assert.equal((await recent(h, null)).status, 401);
+      assert.equal((await recent(h, TOKEN)).status, 403);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('in-flight and purged rows: still listed, without the question once the text is gone', async () => {
+    const h = await harness({ targets: REGISTRY, chris: 'silent' });
+    try {
+      const d = await pairDevice(h);
+      const r = await deviceAsk(h, d, '아직 답 없는 질문');
+      await h.settle();
+      let top = (await recent(h, d.token)).json.items[0];
+      assert.deepEqual([top.question, top.done, top.reply_available], ['아직 답 없는 질문', false, false]);
+      h.app.store.update(r.json.request_id, h.clock.t, { rendered_text: null });
+      top = (await recent(h, d.token)).json.items[0];
+      assert.equal(top.question, null);
+    } finally {
+      await h.close();
+    }
+  });
+});

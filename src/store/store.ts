@@ -366,6 +366,13 @@ export class Store {
     this.db.prepare('DELETE FROM device_targets WHERE principal_id = ?').run(principalId);
   }
 
+  /** This principal's newest requests first (G2 app history: one principal per paired device). */
+  recentOf(principalId: string, limit: number): RequestRow[] {
+    return this.db
+      .prepare('SELECT * FROM requests WHERE principal_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+      .all(principalId, limit) as unknown as RequestRow[];
+  }
+
   /** This principal's requests in the given statuses (oldest first). */
   requestsOf(principalId: string, statuses: readonly RequestStatus[]): RequestRow[] {
     const q = `SELECT * FROM requests WHERE principal_id = ? AND status IN (${statuses.map(() => '?').join(',')}) ORDER BY created_at`;

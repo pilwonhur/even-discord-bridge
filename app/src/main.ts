@@ -1,7 +1,8 @@
-// P1-05 G2 voice app for Chris (docs/p1/P1-design.md §5). 0.5: conversation targets (docs/multi-target.md):
+// P1-05 G2 voice app for Chris (docs/p1/P1-design.md §5). 0.6: idle 위로 쓸기 opens the last 10 answers (history.ts).
+// 0.5: conversation targets (docs/multi-target.md):
 // idle 아래로 쓸기 opens the target list (Chris 기본, TF threads); the relay keeps each device's current target.
 // Replies are read aloud on the iPhone only on request: 두 번 on the reply screen (owner decision 5, no on/off setting).
-//   pairing → idle ⇄ targets
+//   pairing → idle ⇄ targets · idle ⇄ history ⇄ reply
 //           idle → listening → transcribing → confirm → awaiting → reply → idle   (+ error)
 // The relay is the source of truth: only the device token and the last request ID are kept on the phone.
 // Audio stays in memory until it is posted to the Mac relay for whisper, then it is dropped.
@@ -18,12 +19,14 @@ import {
 import type { EvenAppBridge, EvenHubEvent } from '@evenrealities/even_hub_sdk';
 import { RELAY, RelayError, api, uuid } from './api.ts';
 import type { AskView } from './api.ts';
+import { HISTORY_MAX, historyLines } from './history.ts';
+import type { RecentItem } from './history.ts';
 import { paginate } from './paginate.ts';
 import { Speaker, audioSession, sessionInfo } from './speech.ts';
 import { initialIndex, listLines, moveIndex, reasonText, targetTitle } from './targets.ts';
 import type { TargetItem, TargetView } from './targets.ts';
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const MAX_RECORD_MS = 30_000;
 const MAX_PCM_BYTES = 960_000;
 const PAGE_CHARS = 180; // tune on hardware (P1-06)
@@ -48,12 +51,14 @@ type State =
   | { k: 'pairing'; code: string; pairingId: string; secret: string; expiresAt: number; note: string }
   | { k: 'idle'; note: string }
   | { k: 'targets'; list: TargetItem[]; index: number; note: string; busy: boolean }
+  | { k: 'history'; list: RecentItem[]; index: number; note: string; busy: boolean }
   | { k: 'listening'; startedAt: number; hearing: boolean }
   | { k: 'transcribing' }
   // target: what this screen promises; null only with an older relay that has no targets (sends to Chris).
   | { k: 'confirm'; transcriptId: string; text: string; target: TargetView | null; note: string }
   | { k: 'awaiting'; requestId: string; since: number; note: string; target: TargetView | null }
-  | { k: 'reply'; requestId: string; text: string; pages: string[]; page: number; late: boolean; source: TargetView | null }
+  // back: opened from the history list (누르기 returns there); null = from idle or a fresh answer.
+  | { k: 'reply'; requestId: string; text: string; pages: string[]; page: number; late: boolean; source: TargetView | null; back: { list: RecentItem[]; index: number } | null }
   | { k: 'error'; message: string };
 
 let st: State = { k: 'boot' };
@@ -61,6 +66,7 @@ let bridge: EvenAppBridge | null = null;
 let token = '';
 let pageReady = false;
 let gen = 0; // bumps on every state change; async loops stop when it moves on
+let historySupported = true; // false after a 404 from an older relay: 위로 쓸기 falls back to the last answer only
 
 // ---- conversation target (the relay is the source of truth; this is the last value it reported) -----
 let target: TargetView | null = null;
@@ -101,7 +107,9 @@ function lensText(): string {
     case 'pairing':
       return ['Chris · 기기 등록', '', `등록 번호  ${st.code.slice(0, 3)} ${st.code.slice(3)}`, '', 'Mac에서:  npm run admin -- pair ' + st.code, st.note || `${Math.max(0, Math.round((st.expiresAt - Date.now()) / 1000))}초 안에 승인`, '두 번 = 새 번호'].join('\n');
     case 'idle':
-      return [`Chris · ${target ? targetTitle(target) : targetsSupported ? '대상 확인 전' : '기본 채널'}`, '', '누르기 = 말하기', '위로 쓸기 = 지난 답 보기', targetsSupported ? '아래로 쓸기 = 대화 대상 바꾸기' : '', '', st.note].join('\n');
+      return [`Chris · ${target ? targetTitle(target) : targetsSupported ? '대상 확인 전' : '기본 채널'}`, '', '누르기 = 말하기', historySupported ? `위로 쓸기 = 지난 답 (최근 ${HISTORY_MAX}개)` : '위로 쓸기 = 지난 답 보기', targetsSupported ? '아래로 쓸기 = 대화 대상 바꾸기' : '', '', st.note].join('\n');
+    case 'history':
+      return (st.busy && !st.list.length ? ['지난 답', '', st.note] : historyLines(st.list, st.index, Date.now(), st.note)).join('\n');
     case 'targets':
       return (st.busy && !st.list.length ? ['대화 대상', '', st.note] : listLines(st.list, st.index, target?.alias ?? null, st.note)).join('\n');
     case 'listening':
@@ -119,7 +127,8 @@ function lensText(): string {
       const from = st.source && st.source.kind === 'thread' ? ` · ${st.source.label}` : '';
       const head = `Chris 답${from}${n > 1 ? ` ${st.page + 1}/${n}` : ''}${st.late ? ' (늦은 답)' : ''}${speaker.speaking ? ' · 읽는 중' : ''}`;
       const dbl = speaker.speaking ? '멈춤' : '읽기';
-      const foot = n > 1 ? `위·아래 넘기기 · 누르기 닫기 · 두 번 ${dbl}` : `누르기 = 닫기 · 두 번 = ${dbl}`;
+      const close = st.back ? '목록' : '닫기';
+      const foot = n > 1 ? `위·아래 넘기기 · 누르기 ${close} · 두 번 ${dbl}` : `누르기 = ${close} · 두 번 = ${dbl}`;
       return [head, st.pages[st.page] ?? '', '', foot].join('\n');
     }
     case 'error':
@@ -378,10 +387,10 @@ async function poll(myGen: number, id: string): Promise<void> {
 }
 
 /** Reading aloud is only on request (두 번 on this screen), never automatic (owner decision 5). */
-function showReply(v: AskView): void {
+function showReply(v: AskView, back: { list: RecentItem[]; index: number } | null = null): void {
   log(`답 ${v.status} ${v.reply_available ? `${[...v.reply].length}자` : '(본문 없음)'}${v.target ? ` · ${v.target.alias}` : ''}`);
   if (v.reply_available) pendingDisplayed = v.request_id;
-  set({ k: 'reply', requestId: v.request_id, text: v.reply_available ? v.reply : '', pages: paginate(v.reply, PAGE_CHARS), page: 0, late: v.late_reply, source: v.target ?? null });
+  set({ k: 'reply', requestId: v.request_id, text: v.reply_available ? v.reply : '', pages: paginate(v.reply, PAGE_CHARS), page: 0, late: v.late_reply, source: v.target ?? null, back });
 }
 
 async function showLast(): Promise<void> {
@@ -397,6 +406,55 @@ async function showLast(): Promise<void> {
   } catch (e) {
     if (await handleAuthError(e)) return;
     set({ k: 'idle', note: e instanceof RelayError && e.code === 'not_found' ? '지난 답이 서버에 없음' : errorText(e) });
+  }
+}
+
+// ---- answer history (0.6, history.ts) ----------------------------------------------------------------
+
+async function openHistory(): Promise<void> {
+  if (!historySupported) return showLast();
+  set({ k: 'history', list: [], index: 0, note: '불러오는 중…', busy: true });
+  const myGen = gen;
+  try {
+    const { data } = await api.recent(token, HISTORY_MAX);
+    if (gen !== myGen) return;
+    if (!data.items.length) return set({ k: 'idle', note: '지난 질문 없음' });
+    log(`지난 답 목록 ${data.items.length}개`);
+    set({ k: 'history', list: data.items, index: 0, note: '', busy: false });
+  } catch (e) {
+    if (gen !== myGen || (await handleAuthError(e))) return;
+    if (e instanceof RelayError && e.status === 404 && e.code === 'not_found') {
+      historySupported = false;
+      log('이 중계 서버는 지난 답 목록을 지원하지 않음 (바로 전 답만)');
+      return showLast();
+    }
+    set({ k: 'idle', note: errorText(e) });
+  }
+}
+
+async function openHistoryItem(): Promise<void> {
+  if (st.k !== 'history' || st.busy) return;
+  const back = { list: st.list, index: st.index };
+  const item = st.list[st.index];
+  if (!item) return;
+  st.busy = true;
+  st.note = '여는 중…';
+  render();
+  const myGen = gen;
+  try {
+    const { data } = await api.askGet(token, item.request_id, 0);
+    if (gen !== myGen) return;
+    if (!data.done) {
+      set({ k: 'awaiting', requestId: item.request_id, since: Date.now(), note: '이 질문 답 기다리는 중', target: data.target ?? null });
+      return void poll(gen, item.request_id);
+    }
+    showReply(data, back);
+  } catch (e) {
+    if (gen !== myGen || (await handleAuthError(e))) return;
+    if (st.k !== 'history') return;
+    st.busy = false;
+    st.note = e instanceof RelayError && e.code === 'not_found' ? '이 답은 서버에 없음' : errorText(e);
+    render();
   }
 }
 
@@ -477,10 +535,19 @@ function onInput(i: Input): void {
       return;
     case 'idle':
       if (i === 'click') void startListening();
-      else if (i === 'up') void showLast();
+      else if (i === 'up') void openHistory();
       else if (i === 'down') {
         if (targetsSupported) void openTargets();
         else set({ k: 'idle', note: '이 중계 서버는 대상 바꾸기를 지원하지 않음' });
+      }
+      return;
+    case 'history':
+      if (i === 'click') void openHistoryItem();
+      else if (i === 'double') set({ k: 'idle', note: '' });
+      else if (!st.busy && st.list.length) {
+        st.index = moveIndex(st.index, i === 'down' ? 1 : -1, st.list.length);
+        st.note = '';
+        render();
       }
       return;
     case 'targets':
@@ -504,7 +571,10 @@ function onInput(i: Input): void {
       if (i === 'double') set({ k: 'idle', note: '답은 위로 쓸기로 다시 보기' });
       return;
     case 'reply':
-      if (i === 'click') set({ k: 'idle', note: '' });
+      if (i === 'click') {
+        if (st.back) set({ k: 'history', list: st.back.list, index: st.back.index, note: '', busy: false });
+        else set({ k: 'idle', note: '' });
+      }
       else if (i === 'double') {
         // Stop, or read this reply from the start (the only way to read aloud).
         if (speaker.speaking) speaker.stop();

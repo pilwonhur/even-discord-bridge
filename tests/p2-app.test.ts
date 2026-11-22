@@ -65,3 +65,45 @@ describe('G2 app target list (0.5)', () => {
     assert.equal(reasonText(null), '사용 불가');
   });
 });
+
+// G2 app 0.6 answer history: pure lens logic from app/src/history.ts.
+import { clip, historyLines, shortTime, stateText } from '../app/src/history.ts';
+import type { RecentItem } from '../app/src/history.ts';
+
+describe('G2 app answer history (0.6)', () => {
+  const at = (h: number, m: number, day = 22) => new Date(2026, 10, day, h, m).getTime();
+  const NOW = at(15, 0);
+  const rec = (i: number, extra: Partial<RecentItem> = {}): RecentItem => ({
+    request_id: `id-${i}`, created_at: at(14, 50 - i), question: `질문 ${i}`, status: 'completed', done: true,
+    reply_available: true, late_reply: false, target: { alias: 'chris-primary', label: 'Chris 기본', kind: 'channel', tf_id: null }, ...extra,
+  });
+
+  it('time is HH:MM today and M/D HH:MM on another day; long questions are clipped', () => {
+    assert.equal(shortTime(at(9, 5), NOW), '09:05');
+    assert.equal(shortTime(at(18, 0, 21), NOW), '11/21 18:00');
+    assert.equal(clip('가나다라마', 3), '가나다…');
+    assert.equal(clip('가나다', 3), '가나다');
+  });
+
+  it('answer state in a few words', () => {
+    assert.equal(stateText(rec(1)), '');
+    assert.equal(stateText(rec(1, { late_reply: true })), '늦은 답');
+    assert.equal(stateText(rec(1, { reply_available: false })), '답 없음');
+    assert.equal(stateText(rec(1, { done: false, reply_available: false })), '답 기다리는 중');
+  });
+
+  it('ten rows scroll four at a time with the cursor; the cursor row shows source and state', () => {
+    const demo = { alias: 'tf-demo', label: '예시 TF', kind: 'thread' as const, tf_id: 'TF-2099-001' };
+    const list = Array.from({ length: 10 }, (_, i) => rec(i, i === 6 ? { target: demo, late_reply: true, question: '지금 결정할 안건 알려줘 그리고 더 긴 말' } : i === 9 ? { question: null } : {}));
+    const lines = historyLines(list, 6, NOW);
+    assert.equal(lines[0], '지난 답 (7/10)');
+    const rows = lines.slice(1, 1 + LIST_ROWS);
+    assert.equal(rows.length, LIST_ROWS);
+    assert.ok(rows.includes('▶ 14:44 지금 결정할 안건 알려줘 …'), rows.join('|'));
+    assert.equal(lines[1 + LIST_ROWS], '예시 TF · TF-2099-001 · 늦은 답');
+    assert.equal(lines.at(-1), '누르기 보기 · 두 번 닫기');
+    assert.ok(historyLines(list, 9, NOW).some((l) => l.endsWith('(질문 보관 기간 지남)')));
+    assert.equal(historyLines([rec(0)], 0, NOW)[0], '지난 답', 'no counter for one row');
+    assert.equal(historyLines([rec(0)], 0, NOW, '여는 중…').at(-1), '여는 중…');
+  });
+});

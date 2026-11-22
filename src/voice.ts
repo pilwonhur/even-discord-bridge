@@ -38,6 +38,12 @@ export function renderVoiceRequest(o: { requestId: string; principalId: string; 
   ].join('\n');
 }
 
+/** The spoken question inside a posted voice request (the mention line), or null (other format or text purged). */
+export function voiceQuestion(rendered: string | null): string | null {
+  const m = /^<@!?\d+> (.+)$/m.exec(rendered ?? '');
+  return m ? m[1]!.trim() : null;
+}
+
 /** Display text for glasses/Siri: drop the echoed request ID line and markdown decoration. */
 export function cleanReply(text: string, requestId: string): string {
   const id = requestId.replace(/[^0-9a-f-]/gi, '');

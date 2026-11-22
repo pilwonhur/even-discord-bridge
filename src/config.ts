@@ -114,6 +114,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
   const targets = env.RELAY_TARGETS_FILE
     ? loadTargetsFile(env.RELAY_TARGETS_FILE, { defaultAlias: targetAlias, defaultChannelId: ids.channelId, requireSnowflakes: mode === 'live' }, problems)
     : legacyTargets(targetAlias, ids.channelId);
+  for (const b of targets?.responderBotIds() ?? []) {
+    if (b === ids.relayBotId) problems.push('RELAY_TARGETS_FILE: a responder cannot be the relay bot');
+    if (b === ids.chrisBotId) problems.push('RELAY_TARGETS_FILE: Chris is the built-in "chris" responder, not a responders entry');
+  }
 
   const mockChrisMode = (env.RELAY_MOCK_CHRIS || 'request_id') as RelayConfig['mockChrisMode'];
   if (!['request_id', 'reference', 'none', 'silent'].includes(mockChrisMode)) problems.push('RELAY_MOCK_CHRIS invalid');

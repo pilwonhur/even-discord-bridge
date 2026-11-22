@@ -72,6 +72,7 @@ export async function harness(
       extraChannelIds: config.targets.all.map((t) => t.channelId),
       relayBotId: config.relayBotId,
       chrisBotId: config.chrisBotId,
+      responderBotIds: config.targets.responderBotIds(),
       messageContentIntent: o.contentIntent ?? true,
       readinessProblems: o.readinessProblems ?? [],
       chris: { mode: o.chris ?? 'silent', delayMs: 0 },

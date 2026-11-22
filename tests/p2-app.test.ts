@@ -107,3 +107,14 @@ describe('G2 app answer history (0.6)', () => {
     assert.equal(historyLines([rec(0)], 0, NOW, '여는 중…').at(-1), '여는 중…');
   });
 });
+
+import { responderName } from '../app/src/targets.ts';
+
+describe('G2 app responder name (0.7)', () => {
+  it('names the assistant of the target; older relays (no field) and no target mean Chris', () => {
+    assert.equal(responderName({ alias: 'dana', label: 'Dana 일정', kind: 'channel', tf_id: null, responder: 'Dana' }), 'Dana');
+    assert.equal(responderName({ alias: 'tf-demo', label: '예시 TF', kind: 'thread', tf_id: 'TF-2099-001' }), 'Chris');
+    assert.equal(responderName({ alias: 'old', label: 'old', kind: 'channel', tf_id: null, responder: '' }), 'Chris', 'unregistered target');
+    assert.equal(responderName(null), 'Chris');
+  });
+});

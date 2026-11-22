@@ -9,7 +9,7 @@ import type { DiscordAdapter, IncomingMessage, TargetCheck } from './discord/typ
 import type { Logger } from './log.ts';
 import { BusyError, IN_FLIGHT, Store } from './store/store.ts';
 import type { RequestRow, RequestStatus } from './store/store.ts';
-import { viewOf } from './targets.ts';
+import { responderOf, unknownView, viewOf } from './targets.ts';
 import type { Target, Targets, TargetView } from './targets.ts';
 import { isTemplateName, renderRequest, requestMarker } from './templates.ts';
 import type { TemplateName } from './templates.ts';
@@ -351,6 +351,19 @@ export class RelayService {
 
   // ---- API-facing -----------------------------------------------------------
 
+  /** The bot that answers this target (mentioned in the post; the only author read as its reply). */
+  private responderBotId(t: Target): string {
+    return responderOf(t).botId ?? this.cfg.chrisBotId;
+  }
+
+  /** allowed_mentions for a stored request: the bot named on its posted mention line (pinned at accept), else its target's responder. */
+  private mentionFor(alias: string, rendered: string | null): string {
+    const pinned = /^<@!?(\d+)> /m.exec(rendered ?? '')?.[1];
+    if (pinned) return pinned;
+    const t = this.targets.lookup(alias);
+    return t ? this.responderBotId(t) : this.cfg.chrisBotId;
+  }
+
   /** P0 fixed templates: always the default target. */
   submit(principalId: string, idempotencyKey: string, template: TemplateName): SubmitResult {
     const target = this.targets.default;
@@ -366,7 +379,7 @@ export class RelayService {
   submitText(principalId: string, idempotencyKey: string | null, target: Target, text: string): SubmitResult {
     const since = idempotencyKey ? null : this.now() - DEDUP_WINDOW_MS;
     return this.submitCore(principalId, idempotencyKey ?? `auto-${randomUUID()}`, target, FREE_TEXT, textHash(target.alias, text), since, (id) =>
-      renderVoiceRequest({ requestId: id, principalId, chrisBotId: this.cfg.chrisBotId, text, ownerTitle: this.cfg.ownerTitle }),
+      renderVoiceRequest({ requestId: id, principalId, responderBotId: this.responderBotId(target), voiceActions: responderOf(target).voiceActions, text, ownerTitle: this.cfg.ownerTitle }),
     );
   }
 
@@ -464,7 +477,7 @@ export class RelayService {
       reply: text || statusMessage(r.status, r.error_code) || 'Chris의 답에 표시할 내용이 없습니다. Discord에서 확인해 주세요.',
       late_reply: parts.some((p) => p.late === 1),
       error_code: r.error_code,
-      target: t ? viewOf(t) : { alias: r.target, label: r.target, kind: 'channel', tf_id: null },
+      target: t ? viewOf(t) : unknownView(r.target),
     };
   }
 
@@ -481,7 +494,7 @@ export class RelayService {
         done: !IN_FLIGHT.includes(r.status),
         reply_available: parts.length > 0 && cleanReply(parts.map((p) => p.text).join('\n'), r.id).length > 0,
         late_reply: parts.some((p) => p.late === 1),
-        target: t ? viewOf(t) : { alias: r.target, label: r.target, kind: 'channel', tf_id: null },
+        target: t ? viewOf(t) : unknownView(r.target),
       };
     });
   }
@@ -549,7 +562,7 @@ export class RelayService {
         const { messageId } = await this.adapter.send({
           channelId: r.channel_id,
           content: r.rendered_text ?? '',
-          mentionUserId: this.cfg.chrisBotId,
+          mentionUserId: this.mentionFor(r.target, r.rendered_text),
           nonce: r.nonce,
           silent: r.template === FREE_TEXT,
         });
@@ -688,6 +701,10 @@ export class RelayService {
       guildId: this.cfg.guildId,
       isTargetChannel: (ch) => this.targets.byChannel(ch) !== undefined,
       chrisBotId: this.cfg.chrisBotId,
+      responderFor: (ch) => {
+        const t = this.targets.byChannel(ch);
+        return t ? this.responderBotId(t) : undefined;
+      },
       relayBotId: this.cfg.relayBotId,
       requestByDiscordMessage: (id, ch) => {
         const r = this.store.getByDiscordMessage(id);

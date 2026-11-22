@@ -37,6 +37,8 @@ export interface FakeOptions {
   messageContentIntent?: boolean;
   readinessProblems?: string[];
   chris?: { mode: MockChrisMode; delayMs?: number };
+  /** Other assistant bots (registry responders) that answer like the mock Chris when mentioned. */
+  responderBotIds?: string[];
 }
 
 export type SendFault =
@@ -54,7 +56,7 @@ const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 export class FakeDiscord implements DiscordAdapter {
   readonly opts: FakeOptions;
   readonly messages: FakeMessage[] = [];
-  readonly sendAttempts: { at: number; nonce: string }[] = [];
+  readonly sendAttempts: { at: number; nonce: string; mentionUserId?: string }[] = [];
   private handlers: AdapterHandlers | null = null;
   private connected = false;
   private faults: SendFault[] = [];
@@ -124,7 +126,7 @@ export class FakeDiscord implements DiscordAdapter {
   }
 
   async send(p: SendParams): Promise<{ messageId: string }> {
-    this.sendAttempts.push({ at: Date.now(), nonce: p.nonce });
+    this.sendAttempts.push({ at: Date.now(), nonce: p.nonce, mentionUserId: p.mentionUserId });
     const fault = this.faults.shift();
     if (fault?.kind === 'throw') throw new Error('fake: exception before send');
     if (fault?.kind === 'not_sent') throw new SendError('not_sent', 'fake_connection_refused');
@@ -262,13 +264,17 @@ export class FakeDiscord implements DiscordAdapter {
   private maybeChrisReply(req: FakeMessage): void {
     const chris = this.opts.chris;
     if (!chris || chris.mode === 'silent') return;
-    if (!req.content.includes(`<@${this.opts.chrisBotId}>`)) return;
+    // The mentioned bot answers: Chris, or a registry responder (e.g. Dana in its own channel).
+    const bots = [this.opts.chrisBotId, ...(this.opts.responderBotIds ?? [])];
+    const author = bots.find((b) => req.content.includes(`<@${b}>`));
+    if (!author) return;
+    const name = author === this.opts.chrisBotId ? 'Chris' : 'Responder';
     const id = UUID.exec(req.content)?.[0];
-    const text = chris.mode === 'none' ? '[MOCK Chris] 연결 확인' : `요청 ID: ${id}\n[MOCK Chris] 연결 확인`;
+    const text = chris.mode === 'none' ? `[MOCK ${name}] 연결 확인` : `요청 ID: ${id}\n[MOCK ${name}] 연결 확인`;
     const t = setTimeout(() => {
       this.timers.delete(t);
       this.post({
-        authorId: this.opts.chrisBotId,
+        authorId: author,
         authorIsBot: true,
         content: text,
         channelId: req.channelId,

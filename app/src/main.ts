@@ -1,4 +1,5 @@
 // P1-05 G2 voice app for Chris (docs/p1/P1-design.md §5). 0.6: idle 위로 쓸기 opens the last 10 answers (history.ts).
+// 0.7: screens name the assistant that answers the current target (Chris, or e.g. Dana in its channel; docs/responders.md).
 // 0.5: conversation targets (docs/multi-target.md):
 // idle 아래로 쓸기 opens the target list (Chris 기본, TF threads); the relay keeps each device's current target.
 // Replies are read aloud on the iPhone only on request: 두 번 on the reply screen (owner decision 5, no on/off setting).
@@ -23,10 +24,10 @@ import { HISTORY_MAX, historyLines } from './history.ts';
 import type { RecentItem } from './history.ts';
 import { paginate } from './paginate.ts';
 import { Speaker, audioSession, sessionInfo } from './speech.ts';
-import { initialIndex, listLines, moveIndex, reasonText, targetTitle } from './targets.ts';
+import { initialIndex, listLines, moveIndex, reasonText, responderName, targetTitle } from './targets.ts';
 import type { TargetItem, TargetView } from './targets.ts';
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const MAX_RECORD_MS = 30_000;
 const MAX_PCM_BYTES = 960_000;
 const PAGE_CHARS = 180; // tune on hardware (P1-06)
@@ -107,25 +108,25 @@ function lensText(): string {
     case 'pairing':
       return ['Chris · 기기 등록', '', `등록 번호  ${st.code.slice(0, 3)} ${st.code.slice(3)}`, '', 'Mac에서:  npm run admin -- pair ' + st.code, st.note || `${Math.max(0, Math.round((st.expiresAt - Date.now()) / 1000))}초 안에 승인`, '두 번 = 새 번호'].join('\n');
     case 'idle':
-      return [`Chris · ${target ? targetTitle(target) : targetsSupported ? '대상 확인 전' : '기본 채널'}`, '', '누르기 = 말하기', historySupported ? `위로 쓸기 = 지난 답 (최근 ${HISTORY_MAX}개)` : '위로 쓸기 = 지난 답 보기', targetsSupported ? '아래로 쓸기 = 대화 대상 바꾸기' : '', '', st.note].join('\n');
+      return [`${responderName(target)} · ${target ? targetTitle(target) : targetsSupported ? '대상 확인 전' : '기본 채널'}`, '', '누르기 = 말하기', historySupported ? `위로 쓸기 = 지난 답 (최근 ${HISTORY_MAX}개)` : '위로 쓸기 = 지난 답 보기', targetsSupported ? '아래로 쓸기 = 대화 대상 바꾸기' : '', '', st.note].join('\n');
     case 'history':
       return (st.busy && !st.list.length ? ['지난 답', '', st.note] : historyLines(st.list, st.index, Date.now(), st.note)).join('\n');
     case 'targets':
       return (st.busy && !st.list.length ? ['대화 대상', '', st.note] : listLines(st.list, st.index, target?.alias ?? null, st.note)).join('\n');
     case 'listening':
-      return ['Chris', '', st.hearing ? `● 듣는 중…  ${sec(st.startedAt)}초` : '마이크 준비 중…', '', '누르기 = 끝 · 두 번 = 취소', `(최대 ${MAX_RECORD_MS / 1000}초)`].join('\n');
+      return [responderName(target), '', st.hearing ? `● 듣는 중…  ${sec(st.startedAt)}초` : '마이크 준비 중…', '', '누르기 = 끝 · 두 번 = 취소', `(최대 ${MAX_RECORD_MS / 1000}초)`].join('\n');
     case 'transcribing':
-      return 'Chris\n\n인식 중…';
+      return `${responderName(target)}\n\n인식 중…`;
     case 'confirm': {
       const t = [...st.text].length > 150 ? [...st.text].slice(0, 150).join('') + '…' : st.text;
       return ['보낼까요?', st.target ? `→ ${targetTitle(st.target)}` : '', `“${t}”`, st.note, '누르기 = 전송 · 두 번 = 취소'].join('\n');
     }
     case 'awaiting':
-      return ['Chris', st.target ? `→ ${targetTitle(st.target)}` : '', `전송됨 · 답 기다리는 중 ${sec(st.since)}초`, st.note, '', '두 번 = 화면 닫기 (답은 위로 쓸기로 다시 보기)'].join('\n');
+      return [responderName(st.target), st.target ? `→ ${targetTitle(st.target)}` : '', `전송됨 · 답 기다리는 중 ${sec(st.since)}초`, st.note, '', '두 번 = 화면 닫기 (답은 위로 쓸기로 다시 보기)'].join('\n');
     case 'reply': {
       const n = st.pages.length;
       const from = st.source && st.source.kind === 'thread' ? ` · ${st.source.label}` : '';
-      const head = `Chris 답${from}${n > 1 ? ` ${st.page + 1}/${n}` : ''}${st.late ? ' (늦은 답)' : ''}${speaker.speaking ? ' · 읽는 중' : ''}`;
+      const head = `${responderName(st.source)} 답${from}${n > 1 ? ` ${st.page + 1}/${n}` : ''}${st.late ? ' (늦은 답)' : ''}${speaker.speaking ? ' · 읽는 중' : ''}`;
       const dbl = speaker.speaking ? '멈춤' : '읽기';
       const close = st.back ? '목록' : '닫기';
       const foot = n > 1 ? `위·아래 넘기기 · 누르기 ${close} · 두 번 ${dbl}` : `누르기 = ${close} · 두 번 = ${dbl}`;

@@ -66,7 +66,7 @@ describe('registry (FR-01)', () => {
       ['default alias differs from RELAY_TARGET_ALIAS', { default: 'tf-demo', targets: base }],
       ['default disabled', { ...REGISTRY, targets: [{ ...base[0], enabled: false }, base[1]] }],
       ['thread without parent', { ...REGISTRY, targets: [base[0], { ...base[1], parent_id: undefined }] }],
-      ['unknown field (no per-target responder: Chris answers everywhere)', { ...REGISTRY, targets: [base[0], { ...base[1], responder_id: CHRIS }] }],
+      ['unknown field', { ...REGISTRY, targets: [base[0], { ...base[1], responder_id: CHRIS }] }],
       ['label with markup', { ...REGISTRY, targets: [base[0], { ...base[1], label: '<@here>' }] }],
       ['non-snowflake in live', { ...REGISTRY, targets: [base[0], { ...base[1], channel_id: '123' }] }],
     ];

@@ -3,7 +3,8 @@
 // neutralises Discord markup, and posts it under a header that marks it as a relayed,
 // conversation-only request (posted silently: the phone/G2 is alerted only by Chris's reply,
 // whose first line is the answer and last line the request ID). The owner's policy decision D1: anything that needs real
-// action is confirmed in Discord first — stated in the post, enforced by Chris's own policy.
+// action is confirmed in Discord first — stated in the post, enforced by Chris's own policy. Exception (2026-11-22): a
+// responder with voice_actions "allowed" (an assistant's own channel) may change its own records under the guard rules below.
 
 export const MAX_VOICE_CHARS = 500;
 const UUID_ANY = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -28,13 +29,46 @@ export function normalizeVoiceText(raw: unknown): TextCheck {
   return { ok: true, text: t };
 }
 
-export function renderVoiceRequest(o: { requestId: string; principalId: string; chrisBotId: string; text: string; ownerTitle?: string }): string {
+export interface VoiceRequestOptions {
+  requestId: string;
+  principalId: string;
+  /** The bot mentioned on the question line: the target's responder (Chris unless the registry says otherwise). */
+  responderBotId: string;
+  text: string;
+  ownerTitle?: string;
+  /** 'confirm' (default, Chris): real actions are confirmed in Discord. 'allowed': the responder may change its own records. */
+  voiceActions?: 'confirm' | 'allowed';
+}
+
+const LENGTH_RULE =
+  '답은 한 메시지로, 마크다운 없이 한국어 문장으로 시작해 주세요. 내용의 양과 복잡도에 따라 본문 분량을 약 300·600·900·1200·1500자 중 필요한 최소 단계로 선택해 처음부터 충분히 요약하되, 본문은 최대 1500자 이내로 해 주세요. 길이를 억지로 채우거나 300자씩 여러 메시지로 나누지 말고, 추가 요청을 기다리며 필요한 정보를 생략하지 마세요. 위 요청 ID는 본문 분량과 별도로 답변 맨 마지막 줄에 그대로 적어 주세요.';
+
+export function renderVoiceRequest(o: VoiceRequestOptions): string {
+  const owner = o.ownerTitle ?? '사용자';
+  if (o.voiceActions !== 'allowed') {
+    return [
+      '[G2 음성 중계 · 인증된 사용자 요청 · 대화 전용]',
+      `요청 ID: ${o.requestId}`,
+      `인증 주체: ${o.principalId} (작성자는 중계 봇 · 음성 인식 문장이라 오인식이 있을 수 있음)`,
+      `<@${o.responderBotId}> ${o.text}`,
+      `${LENGTH_RULE} 실행·발송·설정 변경이 필요한 일이면 실행하지 말고, Discord에서 ${owner} 확인을 받겠다고만 답해 주세요.`,
+    ].join('\n');
+  }
+  // An assistant's own channel where the owner approved voice changes (docs/responders.md). The glasses show text
+  // only and the sentence may be misheard, so: plain text with item numbers, one clearly named item at a time,
+  // ranges/bulk only after a spoken confirmation, nothing sent outside.
   return [
-    '[G2 음성 중계 · 인증된 사용자 요청 · 대화 전용]',
+    '[G2 음성 중계 · 인증된 사용자 요청 · 처리 허용]',
     `요청 ID: ${o.requestId}`,
     `인증 주체: ${o.principalId} (작성자는 중계 봇 · 음성 인식 문장이라 오인식이 있을 수 있음)`,
-    `<@${o.chrisBotId}> ${o.text}`,
-    `답은 한 메시지로, 마크다운 없이 한국어 문장으로 시작해 주세요. 내용의 양과 복잡도에 따라 본문 분량을 약 300·600·900·1200·1500자 중 필요한 최소 단계로 선택해 처음부터 충분히 요약하되, 본문은 최대 1500자 이내로 해 주세요. 길이를 억지로 채우거나 300자씩 여러 메시지로 나누지 말고, 추가 요청을 기다리며 필요한 정보를 생략하지 마세요. 위 요청 ID는 본문 분량과 별도로 답변 맨 마지막 줄에 그대로 적어 주세요. 실행·발송·설정 변경이 필요한 일이면 실행하지 말고, Discord에서 ${o.ownerTitle ?? '사용자'} 확인을 받겠다고만 답해 주세요.`,
+    `<@${o.responderBotId}> ${o.text}`,
+    [
+      LENGTH_RULE,
+      '안경에서는 버튼을 누를 수 없으니 버튼·카드·첨부 없이 일반 글 한 메시지로 답하고, 항목 번호는 글 안에 그대로 적어 주세요.',
+      `이 요청은 조회뿐 아니라 담당 기록의 상태 변경(완료·진행·보류·대기·취소·등록·질문 답변 등)도 처리해도 됩니다. 음성 인식 문장이라 오인식이 있을 수 있으니, 대상 항목이 하나로 분명할 때만 실행하고, 바꾼 항목의 번호·제목·바뀐 상태와 되돌리는 말(예: "방금 거 취소")을 답에 적어 주세요.`,
+      `대상이 분명하지 않거나, "전부"·"다"처럼 범위로 여러 항목을 바꾸는 일이면 실행하지 말고 후보와 바꿀 내용을 보여 준 뒤, 다음 음성 요청의 확인("진행해")을 받고 실행해 주세요.`,
+      `메일·메시지를 밖으로 보내는 일과 설정 변경은 하지 말고, Discord에서 ${owner} 확인을 받겠다고 답해 주세요.`,
+    ].join(' '),
   ].join('\n');
 }
 

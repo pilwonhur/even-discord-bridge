@@ -7,6 +7,8 @@ export interface TargetView {
   label: string;
   kind: 'channel' | 'thread';
   tf_id: string | null;
+  /** Assistant that answers here ("Chris", "Dana"); absent from relays before 2026-11-22 (= Chris). */
+  responder?: string;
 }
 
 export interface TargetItem extends TargetView {
@@ -21,6 +23,11 @@ export const LIST_ROWS = 4;
 export function targetTitle(t: TargetView | null): string {
   if (!t) return 'Chris';
   return t.tf_id && !t.label.includes(t.tf_id) ? `${t.label} · ${t.tf_id}` : t.label;
+}
+
+/** Name shown where the answering assistant is meant ("Dana 답"): the target's responder, else Chris. */
+export function responderName(t: TargetView | null | undefined): string {
+  return t?.responder || 'Chris';
 }
 
 /** Why a target cannot be used, in a few words for the lens (reason codes from the relay). */

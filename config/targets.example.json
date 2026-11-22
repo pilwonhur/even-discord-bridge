@@ -1,7 +1,20 @@
 {
   "default": "chris-primary",
   "targets": [
-    { "alias": "chris-primary", "label": "Chris 기본", "kind": "channel", "channel_id": "<DISCORD_CHANNEL_ID>" },
+    {
+      "alias": "chris-primary",
+      "label": "Chris 기본",
+      "kind": "channel",
+      "channel_id": "<DISCORD_CHANNEL_ID>"
+    },
+    {
+      "alias": "dana",
+      "label": "Dana 일정",
+      "kind": "channel",
+      "channel_id": "<assistant channel ID>",
+      "responder": "dana",
+      "enabled": false
+    },
     {
       "alias": "tf-example",
       "label": "예시 TF",
@@ -12,5 +25,14 @@
       "enabled": false
     }
   ],
-  "tf_auto": { "parent_id": "<TF parent channel ID>" }
+  "tf_auto": {
+    "parent_id": "<TF parent channel ID>"
+  },
+  "responders": {
+    "dana": {
+      "name": "Dana",
+      "bot_id": "<assistant bot user ID>",
+      "voice_actions": "allowed"
+    }
+  }
 }

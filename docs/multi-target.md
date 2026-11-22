@@ -1,13 +1,13 @@
 # 다중 대상(채널·TF 스레드) 전환
 
-G2 안경에서 대화 대상(기본 채널, TF 스레드)을 골라 질문하는 기능의 설계와 동작. 앱 0.5부터 있다.
+G2 안경에서 대화 대상(기본 채널, TF 스레드, 비서 전용 채널)을 골라 질문하는 기능의 설계와 동작. 앱 0.5부터 있다.
 이 문서의 이름·번호(`예시 TF`, `TF-2099-001`)는 모두 가상값이다. 실제 Discord ID는 저장소 밖의 `config/targets.json`에만 둔다.
 
 ## 규칙
 
 1. 시작 대상은 마지막에 쓴 대상이다(기기별 저장, 재시작 후 유지). 저장된 것이 없으면 기본 채널.
 2. 전환은 안경 목록에서 고른다. 첫 화면 **아래로 쓸기 = 대상 목록**.
-3. 모든 대상의 응답자는 기본 비서(Chris)다.
+3. 기본 응답자는 기본 비서(Chris)다. 비서 전용 채널은 그 비서가 답할 수 있다([responders.md](responders.md)).
 4. 보관(자동 보관 포함)·잠긴 TF에는 보내지 않고 안경에 알린다. 다시 여는 것은 사람이 Discord에서 한다.
 5. 답을 기다리는 동안(`accepted`/`sending`/`awaiting_reply`)에는 다른 대상으로 바꿀 수 없다.
    `delivery_unknown`은 막지 않고, 기본 채널로 돌아가기는 언제나 된다.
@@ -40,7 +40,7 @@ G2 안경에서 대화 대상(기본 채널, TF 스레드)을 골라 질문하�
 
 - **요청별 고정**: 대상 alias, 채널(스레드) ID, 대상 버전을 요청에 저장한다(마이그레이션 3).
   전송·재시도·재시작 복구·답 연결은 모두 이 값을 쓰고, 기기의 현재 선택은 보지 않는다.
-- **답 연결**: 등록된 대상의 채널에서 Chris가 쓴 글만 본다. 요청 ID 본문 일치는 같은 채널에 게시한 요청만,
+- **답 연결**: 그 대상의 채널에서 그 대상의 응답자가 쓴 글만 본다. 요청 ID 본문 일치는 같은 채널에 게시한 요청만,
   답글 참조는 같은 채널의 **답글**만 인정한다(전달·다른 채널 참조는 인정하지 않음).
 - **게이트웨이**: 등록된 채널·스레드 밖의 메시지는 읽지도 저장하지도 않는다. 다른 비서가 쓴 글은 본문 없이 메타데이터만 남고 안경에는 가지 않는다.
 - **보관된 스레드**: Discord는 보관된(잠기지 않은) 스레드에 글을 쓰면 보관을 풀어 버린다. 그래서 스레드 대상은
@@ -53,7 +53,7 @@ G2 안경에서 대화 대상(기본 채널, TF 스레드)을 골라 질문하�
 
 | 호출 | 결과 |
 |---|---|
-| `GET /v1/targets` | `{current, targets:[{alias,label,kind,tf_id,available,reason}], notice}` — 저장된 대상을 못 쓰게 됐으면 기본 채널로 돌리고 `notice`를 한 번 준다 |
+| `GET /v1/targets` | `{current, targets:[{alias,label,kind,tf_id,responder,available,reason}], notice}` — 저장된 대상을 못 쓰게 됐으면 기본 채널로 돌리고 `notice`를 한 번 준다 |
 | `POST /v1/targets/select {target}` | `{current}` / 404 `target_not_found` / 409 `switch_blocked_pending`, `target_unavailable`(+`reason`, `current`) |
 | `POST /v1/ask {transcript_id, target}` | 기기의 현재 대상으로 보낸다. 앱이 보여 준 `target`과 다르면 보내지 않고 409 `target_mismatch` |
 | `GET /v1/ask/{id}` | 답과 `target: {alias,label,kind,tf_id}` (답의 출처 표시용) |

@@ -9,6 +9,7 @@ import type { App } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
 import { FakeDiscord } from '../src/discord/fake.ts';
 import type { MockChrisMode } from '../src/discord/fake.ts';
+import type { LiveRecogniser } from '../src/live.ts';
 import { createLogger } from '../src/log.ts';
 import { FakeTranscriber } from '../src/stt.ts';
 import type { Transcriber } from '../src/stt.ts';
@@ -47,6 +48,8 @@ export async function harness(
     dir?: string;
     fake?: FakeDiscord;
     transcriber?: Transcriber;
+    /** Live text with this recogniser. Without it live text is off (RELAY_LIVE_STT=0): no test starts whisper-server. */
+    live?: LiveRecogniser;
     /** Multi-target registry document (written to <dir>/targets.json and named by RELAY_TARGETS_FILE). */
     targets?: unknown;
   } = {},
@@ -62,8 +65,10 @@ export async function harness(
     DISCORD_BOT_TOKEN: FAKE_BOT_TOKEN,
     RELAY_RATE_LIMIT_PER_MINUTE: '1000',
     RELAY_VOICE_TOKEN: VOICE_TOKEN,
+    RELAY_LIVE_STT: o.live ? '1' : '0',
   };
   const config = { ...loadConfig(env), port: 0 };
+  const clock = { t: Date.UTC(2026, 10, 16, 12, 0, 0) };
   const fake =
     o.fake ??
     new FakeDiscord({
@@ -76,10 +81,10 @@ export async function harness(
       messageContentIntent: o.contentIntent ?? true,
       readinessProblems: o.readinessProblems ?? [],
       chris: { mode: o.chris ?? 'silent', delayMs: 0 },
+      now: () => clock.t,
     });
   const logs: string[] = [];
   const sleeps: number[] = [];
-  const clock = { t: Date.UTC(2026, 10, 16, 12, 0, 0) };
 
   const build = () =>
     createApp(config, {
@@ -92,6 +97,7 @@ export async function harness(
       sweepIntervalMs: 0,
       extraPrincipals: [{ principalId: 'someone-else', token: OTHER_TOKEN }],
       transcriber: o.transcriber ?? new FakeTranscriber(),
+      liveRecogniser: o.live,
     });
 
   let app = build();

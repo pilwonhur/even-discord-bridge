@@ -52,7 +52,8 @@ npm start
 | awaiting_reply | 유지. Gateway 연결 후 요청 메시지 이후 최대 100개를 REST로 catch-up |
 | delivery_unknown | 자기 게시 재탐색 |
 
-재게시는 어떤 경우에도 자동으로 하지 않는다.
+재게시는 어떤 경우에도 자동으로 하지 않는다. 답 대기 마감은 게시 시각 + 접수 때 정한 한도(G2 240초, Siri·CLI 120초)이고 재시작해도 늘어나지 않는다.
+꺼져 있던 사이 마감이 지난 요청은 시간 초과로 끝내고, 그사이 온 답은 “늦은 답”으로 붙인다(최근 24시간, 5건까지).
 
 ## 5. 운영자 도구
 
@@ -63,6 +64,8 @@ npm run admin -- confirm-posted <request_id> <discord_message_id>   # Discord에
 npm run admin -- resolve-failed <request_id>           # 게시 안 된 것을 확인한 경우. 채널 잠금 해제
 npm run admin -- purge                                 # 보존 정책 즉시 적용 (텍스트 7일, 메타 30일)
 ```
+`confirm-posted`는 메시지 ID에 든 작성 시각으로 마감을 정한다. 보낸 시각과 10초 넘게 어긋나는 ID는 거절한다. 이미 마감이 지났으면 곧 시간 초과가 된다.
+
 Discord의 메시지는 어떤 도구로도 삭제하지 않는다. 시험 글은 증거로 남긴다.
 
 대화 대상(채널·TF 스레드): `config/targets.json`(저장소 제외, 형식은 `config/targets.example.json`)을 고친 뒤 재시작해야 반영된다.

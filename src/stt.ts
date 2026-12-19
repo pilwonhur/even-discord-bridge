@@ -3,19 +3,27 @@
 // removed as soon as whisper exits. Audio never leaves the Mac and is never kept.
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
 export const SAMPLE_RATE = 16_000;
-export const MAX_AUDIO_MS = 30_000;
-export const MAX_PCM_BYTES = (SAMPLE_RATE * 2 * MAX_AUDIO_MS) / 1000; // 960,000
+export const MAX_AUDIO_MS = 120_000; // owner decision 2026-12-19; the app stops at the same size (app/src/recorder.ts)
+export const MAX_PCM_BYTES = (SAMPLE_RATE * 2 * MAX_AUDIO_MS) / 1000; // 3,840,000
 export const MIN_PCM_BYTES = (SAMPLE_RATE * 2 * 300) / 1000; // 0.3 s
+
+/** whisper gets this long. The app waits for this plus its upload time (app/src/api.ts TRANSCRIBE_TIMEOUT_MS).
+ *  Synthetic 118 s speech took about 4.6 s with ggml-small on the relay Mac (docs/g2-long-voice.md). */
+export const WHISPER_TIMEOUT_MS = 60_000;
+const TEMP_PREFIX = 'relay-stt-';
+/** Far longer than one recognition can run: an older folder was left behind by a killed relay. */
+const STALE_AUDIO_MS = 10 * 60_000;
 
 export interface Transcriber {
   readonly model: string;
   available(): boolean;
-  transcribe(pcm: Buffer): Promise<string>;
+  /** `signal`: the caller went away (cancelled on the glasses); stop working on it. */
+  transcribe(pcm: Buffer, signal?: AbortSignal): Promise<string>;
 }
 
 /** Length and loudness. maxFrameRms = RMS of the loudest 50 ms frame (speech vs. room noise). */
@@ -35,11 +43,15 @@ export function pcmStats(pcm: Buffer): { audioMs: number; maxFrameRms: number } 
   return { audioMs: Math.round((samples / SAMPLE_RATE) * 1000), maxFrameRms: Math.round(max) };
 }
 
-/** whisper output → one plain line; drops "[음악]"/"(박수)"-style non-speech tags and dialogue dashes. */
+const NON_SPEECH =
+  /^(?:(?:배경|잔잔한|신나는|경쾌한)?(?:음악|박수|웃음|침묵|무음|정적|잡음|소음|효과음|기침|한숨|노래)(?:소리)?(?:중|이흐른다|이나온다)?|음성없음|말없음|blankaudio|(?:upbeat|soft)?music(?:playing)?|applause|laughter|laughs|silence|noise|inaudible|coughs?|sighs?|nospeech)$/i;
+
+/** whisper output → one plain line; drops known non-speech tags ("[음악]", "(박수)") and dialogue dashes.
+ *  Anything else in brackets may be speech and stays: a long transcript must not lose words (A-8). */
 export function cleanTranscript(raw: string): string {
   return raw
-    .replace(/\[[^\]]*\]|\([^)]*\)|（[^）]*）/g, ' ')
-    .replace(/(^|\s)-\s*/g, ' ')
+    .replace(/\[([^[\]]{1,24})\]|\(([^()]{1,24})\)|（([^（）]{1,24})）/g, (all, a?: string, b?: string, c?: string) => (NON_SPEECH.test((a ?? b ?? c ?? '').replace(/[\s_.♪~-]/g, '')) ? ' ' : all))
+    .replace(/(^|\s)-(?!\d)\s*/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -62,6 +74,19 @@ export function wav(pcm: Buffer): Buffer {
   return Buffer.concat([h, pcm]);
 }
 
+/** Recordings a killed relay left in the temp folder (normally removed as soon as whisper exits). Returns how many. */
+export async function removeStaleAudio(dir = tmpdir(), now = Date.now()): Promise<number> {
+  let n = 0;
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    if (!name.startsWith(TEMP_PREFIX)) continue;
+    const p = join(dir, name);
+    const s = await stat(p).catch(() => null);
+    if (!s?.isDirectory() || now - s.mtimeMs < STALE_AUDIO_MS) continue;
+    await rm(p, { recursive: true, force: true }).then(() => n++, () => {});
+  }
+  return n;
+}
+
 export class WhisperCli implements Transcriber {
   readonly model: string;
   private readonly bin: string;
@@ -77,8 +102,8 @@ export class WhisperCli implements Transcriber {
     return existsSync(this.bin) && existsSync(this.modelPath);
   }
 
-  async transcribe(pcm: Buffer): Promise<string> {
-    const dir = await mkdtemp(join(tmpdir(), 'relay-stt-')); // 0700
+  async transcribe(pcm: Buffer, signal?: AbortSignal): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), TEMP_PREFIX)); // 0700
     const file = join(dir, 'a.wav');
     try {
       await writeFile(file, wav(pcm), { mode: 0o600 });
@@ -86,7 +111,7 @@ export class WhisperCli implements Transcriber {
         execFile(
           this.bin,
           ['-m', this.modelPath, '-l', 'ko', '-nt', '-np', '-t', '4', '-f', file],
-          { timeout: 60_000, maxBuffer: 1 << 20, encoding: 'utf8' },
+          { timeout: WHISPER_TIMEOUT_MS, maxBuffer: 1 << 20, encoding: 'utf8', signal },
           (err, stdout) => (err ? reject(new Error(`whisper_failed: ${err.code ?? err.signal ?? 'error'}`)) : resolve(stdout)),
         );
       });
@@ -108,7 +133,7 @@ export class FakeTranscriber implements Transcriber {
   available(): boolean {
     return true;
   }
-  async transcribe(_pcm: Buffer): Promise<string> {
+  async transcribe(_pcm: Buffer, _signal?: AbortSignal): Promise<string> {
     this.calls++;
     return this.text;
   }

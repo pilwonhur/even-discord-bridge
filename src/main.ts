@@ -1,6 +1,7 @@
 // Entry point: manual start only. No daemon/service registration (P0 non-scope).
 import { createApp } from './app.ts';
 import { ConfigError, loadConfig } from './config.ts';
+import { removeStaleAudio } from './stt.ts';
 
 let config;
 try {
@@ -14,6 +15,8 @@ try {
 }
 
 const app = createApp(config);
+const stale = await removeStaleAudio();
+if (stale) app.logger.warn('stale_audio_removed', { folders: stale });
 const port = await app.listen();
 app.logger.info('listening', { host: config.bindHost, port, mode: config.mode, stt_min_rms: config.sttMinRms, ready: app.service.isReady(), problems: app.service.readiness().problems });
 if (config.mode === 'mock') app.logger.warn('mock_mode', { note: 'Discord is simulated; replies are [MOCK Chris] and are not evidence of the real Chris.' });

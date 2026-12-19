@@ -128,4 +128,17 @@ CREATE TABLE device_targets (
 );
 `,
   },
+  {
+    version: 4,
+    sql: `
+-- requirement B-9: the reply timeout fixed at acceptance (G2 240 s, others as configured), so recovery,
+-- confirm-posted and later config changes never move it. NULL for requests from before this migration.
+ALTER TABLE requests ADD COLUMN reply_timeout_ms INTEGER;
+-- A-14: the G2 transcript this request sends. One transcript is posted at most once; only a request that certainly
+-- was not posted (failed, no post seen, no reply seen) frees it for another try.
+ALTER TABLE requests ADD COLUMN transcript_id TEXT;
+CREATE UNIQUE INDEX requests_one_per_transcript ON requests(transcript_id)
+  WHERE transcript_id IS NOT NULL AND NOT (status = 'failed' AND discord_message_id IS NULL AND first_reply_at IS NULL);
+`,
+  },
 ];

@@ -12,6 +12,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { DEFAULT_MIN_RMS, MIN_RMS_CEIL, MIN_RMS_FLOOR, parseMinRms, parseSttLog, suggestCutoff } from './calibrate.ts';
+import { DEFAULT_REPLY_TIMEOUT_MS, plausiblePost, postedAt, timeoutOf } from './deadline.ts';
 import { Store } from './store/store.ts';
 
 const dbPath = process.env.RELAY_DB_PATH || './data/relay.sqlite';
@@ -55,8 +56,18 @@ try {
     const ok = store.transition(a, ['delivery_unknown', 'accepted'], 'failed', now, { error_code: 'operator_marked_failed' }, 'operator');
     out({ ok, note: ok ? 'channel lock released; nothing was posted or deleted on Discord' : 'not in delivery_unknown/accepted' });
   } else if (cmd === 'confirm-posted' && a && b && /^\d{17,20}$/.test(b)) {
-    const ok = store.transition(a, ['delivery_unknown'], 'awaiting_reply', now, { discord_message_id: b, sent_at: now, deadline_at: now + (Number(process.env.RELAY_REPLY_TIMEOUT_SECONDS) || 120) * 1000, error_code: null }, 'operator_confirmed_post');
-    out({ ok });
+    // The wait still ends at post time + the request's own timeout: confirming late never restarts it (PRD B-2).
+    const r = store.get(a);
+    if (!r || r.status !== 'delivery_unknown') out({ ok: false, note: 'not in delivery_unknown' });
+    else if (!plausiblePost(r, b, now)) {
+      out({ ok: false, note: 'this message was not created while the request was being sent; check the message ID' });
+      process.exitCode = 1;
+    } else {
+      const t = postedAt(r, b, now);
+      const deadline = t + timeoutOf(r, DEFAULT_REPLY_TIMEOUT_MS);
+      const ok = store.transition(a, ['delivery_unknown'], 'awaiting_reply', now, { discord_message_id: b, sent_at: t, deadline_at: deadline, error_code: null }, 'operator_confirmed_post');
+      out({ ok, posted_at: new Date(t).toISOString(), deadline_at: new Date(deadline).toISOString(), ...(deadline <= now ? { note: 'the wait is already over; the running relay marks it timed out' } : {}) });
+    }
   } else if (cmd === 'purge') {
     out(store.purge(now, Number(process.env.RELAY_TEXT_RETENTION_DAYS) || 7, Number(process.env.RELAY_METADATA_RETENTION_DAYS) || 30));
   } else if (cmd === 'pair' && a && /^\d{6}$/.test(a)) {

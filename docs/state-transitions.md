@@ -23,6 +23,7 @@
 
 - **in-flight(채널 잠금)**: `accepted`, `sending`, `awaiting_reply`, `delivery_unknown`. DB 부분 유일 인덱스 `requests_one_inflight`로 강제. 종료 상태가 되면 잠금 해제.
 - **delivery_unknown은 자동으로 풀리지 않는다.** 재게시하면 Chris가 두 번 실행될 수 있으므로 운영자가 Discord에서 확인 후 `admin.ts confirm-posted` 또는 `resolve-failed`.
+- **마감**: 게시 시각(Discord 메시지 ID의 시각, 보낸 시각~확인 시각 안으로 제한) + 접수 때 저장한 한도. 서버가 받은 시각이 마감과 같거나 늦으면 늦은 답이다. 조회·다음 질문·재시작 등 모든 경로가 마감부터 판정하고, 한 번 정한 마감은 바뀌지 않는다(`src/deadline.ts`). 게시 시각을 모르는 동안은 보낸 시각 + 한도를 임시 마감으로 쓴다.
 - **completed의 의미**: “대응 조건을 만족한 Chris 메시지를 처음 받았다”. OpenClaw run 완료가 아니다(`run_completion: "unverified"`). 기본 `progress` 스트리밍에서는 이 메시지가 이후 편집될 수 있고, 편집은 같은 part의 `text`/`edited_at`에 반영된다.
 - 본문이 비어 있는 대응 메시지(Message Content Intent 상실 등) → `failed / reply_content_unavailable`. 성공으로 표시하지 않는다.
 

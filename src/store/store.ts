@@ -42,6 +42,10 @@ export interface RequestRow {
   timed_out_at: number | null;
   /** Registry version of the pinned target (migration 3); null for older requests. */
   target_version: string | null;
+  /** Reply timeout fixed at acceptance (migration 4); null for older requests. */
+  reply_timeout_ms: number | null;
+  /** G2 transcript sent by this request (migration 4); null for Siri, CLI and older requests. */
+  transcript_id: string | null;
 }
 
 export interface DeviceTargetRow {
@@ -149,12 +153,26 @@ export class Store {
       .get(principalId, bodyHash, since) as RequestRow | undefined;
   }
 
+  /** The request that sent (or may have sent) this transcript; a certainly unposted failure does not count (A-14). */
+  findByTranscript(principalId: string, transcriptId: string): RequestRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM requests WHERE principal_id = ? AND transcript_id = ? AND NOT (status = 'failed' AND discord_message_id IS NULL AND first_reply_at IS NULL)")
+      .get(principalId, transcriptId) as RequestRow | undefined;
+  }
+
   get(id: string): RequestRow | undefined {
     return this.db.prepare('SELECT * FROM requests WHERE id = ?').get(id) as RequestRow | undefined;
   }
 
   getByDiscordMessage(messageId: string): RequestRow | undefined {
     return this.db.prepare('SELECT * FROM requests WHERE discord_message_id = ?').get(messageId) as RequestRow | undefined;
+  }
+
+  /** Newest waits that ended without any answer: one may have arrived on Discord while the relay was not connected. */
+  unansweredTimeouts(since: number, limit: number): RequestRow[] {
+    return this.db
+      .prepare("SELECT * FROM requests WHERE status = 'timed_out' AND first_reply_at IS NULL AND discord_message_id IS NOT NULL AND timed_out_at >= ? ORDER BY created_at DESC LIMIT ?")
+      .all(since, limit) as unknown as RequestRow[];
   }
 
   listByStatus(statuses: readonly RequestStatus[]): RequestRow[] {
@@ -168,16 +186,17 @@ export class Store {
 
   /** Inserts a new accepted request. Throws BusyError if the target already has one in flight. */
   insertAccepted(
-    r: Pick<RequestRow, 'id' | 'principal_id' | 'idempotency_key' | 'body_hash' | 'target' | 'channel_id' | 'template' | 'rendered_text' | 'nonce'> & { target_version?: string | null },
+    r: Pick<RequestRow, 'id' | 'principal_id' | 'idempotency_key' | 'body_hash' | 'target' | 'channel_id' | 'template' | 'rendered_text' | 'nonce'> &
+      Partial<Pick<RequestRow, 'target_version' | 'reply_timeout_ms' | 'transcript_id'>>,
     now: number,
   ): RequestRow {
     try {
       this.db
         .prepare(
-          `INSERT INTO requests (id, principal_id, idempotency_key, body_hash, target, channel_id, template, rendered_text, status, nonce, created_at, updated_at, target_version)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, ?, ?)`,
+          `INSERT INTO requests (id, principal_id, idempotency_key, body_hash, target, channel_id, template, rendered_text, status, nonce, created_at, updated_at, target_version, reply_timeout_ms, transcript_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, ?, ?, ?, ?)`,
         )
-        .run(r.id, r.principal_id, r.idempotency_key, r.body_hash, r.target, r.channel_id, r.template, r.rendered_text, r.nonce, now, now, r.target_version ?? null);
+        .run(r.id, r.principal_id, r.idempotency_key, r.body_hash, r.target, r.channel_id, r.template, r.rendered_text, r.nonce, now, now, r.target_version ?? null, r.reply_timeout_ms ?? null, r.transcript_id ?? null);
     } catch (e) {
       const msg = String((e as Error).message);
       if (msg.includes('requests.target') || msg.includes('requests_one_inflight')) throw new BusyError('target busy');

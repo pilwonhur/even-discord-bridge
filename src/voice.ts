@@ -6,7 +6,12 @@
 // action is confirmed in Discord first — stated in the post, enforced by Chris's own policy. Exception (2026-11-22): a
 // responder with voice_actions "allowed" (an assistant's own channel) may change its own records under the guard rules below.
 
+/** Siri and other free-text clients. */
 export const MAX_VOICE_CHARS = 500;
+/** Paired G2 glasses, every target (owner decision 2, 2026-12-19): fits under both kinds of fixed text below. */
+export const MAX_G2_CHARS = 1100;
+/** Discord's limit for one message. Compared with UTF-16 length, the larger way to count. */
+export const DISCORD_MAX_CHARS = 2000;
 const UUID_ANY = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 // C0/C1 controls, zero-width and bidi override characters.
 const INVISIBLE_RANGES: [number, number][] = [[0x00, 0x1f], [0x7f, 0x9f], [0x200b, 0x200f], [0x2028, 0x202e], [0x2060, 0x2064], [0x2066, 0x2069], [0xfeff, 0xfeff]];
@@ -15,12 +20,17 @@ const INVISIBLE = new RegExp('[' + INVISIBLE_RANGES.map(([a, b]) => `${cp(a)}-${
 
 export type TextCheck = { ok: true; text: string } | { ok: false; code: 'text_required' | 'text_empty' | 'text_too_long' | 'text_not_allowed' };
 
-export function normalizeVoiceText(raw: unknown): TextCheck {
+/** Length as counted against MAX_VOICE_CHARS / MAX_G2_CHARS: characters of the sentence as it would be posted. */
+export const voiceLength = (raw: string) => [...oneLine(raw)].length;
+
+// One line only: a multi-line input could imitate the relay header ("요청 ID: …").
+const oneLine = (raw: string) => raw.normalize('NFC').replace(INVISIBLE, ' ').replace(/\s+/g, ' ').trim();
+
+export function normalizeVoiceText(raw: unknown, maxChars = MAX_VOICE_CHARS): TextCheck {
   if (typeof raw !== 'string') return { ok: false, code: 'text_required' };
-  // One line only: a multi-line input could imitate the relay header ("요청 ID: …").
-  let t = raw.normalize('NFC').replace(INVISIBLE, ' ').replace(/\s+/g, ' ').trim();
+  let t = oneLine(raw);
   if (!t) return { ok: false, code: 'text_empty' };
-  if ([...t].length > MAX_VOICE_CHARS) return { ok: false, code: 'text_too_long' };
+  if ([...t].length > maxChars) return { ok: false, code: 'text_too_long' };
   // A UUID in the sentence could be echoed by Chris and confuse request-ID correlation.
   if (UUID_ANY.test(t)) return { ok: false, code: 'text_not_allowed' };
   // No user/role/channel mentions, @everyone/@here or other <…> markup can survive.
@@ -101,17 +111,17 @@ export function cleanReply(text: string, requestId: string): string {
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-/** Korean status line for clients that just show/speak `reply` (Siri Shortcut). */
-export function statusMessage(status: string, errorCode: string | null): string {
+/** Korean status line for clients that just show/speak `reply` (Siri Shortcut). `name`: who was asked. */
+export function statusMessage(status: string, errorCode: string | null, name = 'Chris'): string {
   switch (status) {
     case 'accepted':
     case 'sending':
     case 'awaiting_reply':
-      return '아직 Chris 답을 기다리는 중입니다. 잠시 후 다시 확인해 주세요.';
+      return `아직 ${name} 답을 기다리는 중입니다. 잠시 후 다시 확인해 주세요.`;
     case 'delivery_unknown':
       return '전송됐는지 확인하지 못했습니다. Discord에서 확인해 주세요.';
     case 'timed_out':
-      return 'Chris가 제한 시간 안에 답하지 않았습니다. 나중에 다시 확인해 주세요.';
+      return `${name === 'Chris' ? 'Chris가' : `${name} 비서가`} 제한 시간 안에 답하지 않았습니다. 나중에 다시 확인해 주세요.`;
     case 'ambiguous_response':
       return '답을 이 질문과 확실히 연결하지 못했습니다. Discord에서 확인해 주세요.';
     case 'failed':
@@ -135,7 +145,7 @@ export function targetReason(reason: string): string {
   return m[reason] ?? `이 대상을 지금 쓸 수 없어 (${reason})`;
 }
 
-export function errorMessage(code: string): string {
+export function errorMessage(code: string, maxChars = MAX_VOICE_CHARS): string {
   const m: Record<string, string> = {
     unauthenticated: '인증에 실패했습니다. 단축어의 토큰을 확인해 주세요.',
     principal_disabled: '이 기기의 접근이 꺼져 있습니다.',
@@ -146,7 +156,8 @@ export function errorMessage(code: string): string {
     relay_not_ready: '중계 서비스가 Discord에 연결되어 있지 않습니다.',
     text_required: '보낼 문장이 없습니다.',
     text_empty: '말씀을 인식하지 못했습니다.',
-    text_too_long: `문장이 너무 깁니다 (${MAX_VOICE_CHARS}자 이내).`,
+    text_too_long: `문장이 너무 깁니다 (${maxChars}자 이내).`,
+    post_too_long: '안내문까지 합치면 Discord 한 메시지를 넘어 보내지 않았습니다. 나눠서 다시 말해 주세요.',
     text_not_allowed: '보낼 수 없는 문장입니다.',
     not_found: '요청을 찾을 수 없습니다.',
     device_revoked: '이 기기의 등록이 취소되었습니다. 다시 등록해 주세요.',

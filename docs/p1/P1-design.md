@@ -1,6 +1,6 @@
 # P1 설계 — G2/R1 음성으로 Chris와 대화 (I-08)
 
-상태: **설계와 구현 상태.** 동작은 README가 우선한다.
+상태: **초기 설계 기록.** 지금 동작은 README와 기능별 문서가 우선한다(0.9.1부터 확인 단계 없이 바로 전송).
 범위(PRD §3 P1): G2/R1 앱, 음성 인식, 짧은 한국어 답변 표시, 휴대폰 잠금/복귀, 연결 복원. 기본 상대 Chris. “첫 유용한 문장”까지 지연 측정.
 비범위: 여러 비서·채널 선택, 분할/수정 응답 완전 지원, 검색, 그 밖의 앱 기능(후속).
 
@@ -59,7 +59,7 @@ private build의 `.ehpk`는 Even 개발자 포털로 업로드되므로 토큰�
 4. 서버는 토큰 해시만 저장, `admin -- revoke-device`로 즉시 폐기. P0 CLI 토큰과 별도 principal 레코드(같은 사용자 주체)
 
 ### 4.2 `POST /v1/transcriptions`
-- 본문: `application/octet-stream` PCM s16le 16 kHz mono, 최대 30초(960 KB). 헤더 `Idempotency-Key`.
+- 본문: `application/octet-stream` PCM s16le 16 kHz mono, 최대 30초(960 KB; 앱 0.8부터 120초·3,840,000바이트, [g2-long-voice.md](../g2-long-voice.md)). 헤더 `Idempotency-Key`.
 - 응답: `{transcript_id, text, duration_ms, stt_ms, model}`. 빈 인식·잡음은 `no_speech`.
 - 동시 1건, 분당 제한. 오디오 파일은 처리 후 즉시 삭제.
 
@@ -91,7 +91,7 @@ private build의 `.ehpk`는 Even 개발자 포털로 업로드되므로 토큰�
 | 상태 | G2 표시 (예) | 입력 |
 |---|---|---|
 | idle | `Chris · Chris 채널` / `누르면 말하기` | 누르기: 녹음 시작 · 길게 누르기(보조): 누르는 동안 녹음 |
-| listening | `● 듣는 중… 12초` | 누르기: 끝 · 두 번: 취소 · 30초 자동 종료 |
+| listening | `● 듣는 중… 12초` | 누르기: 끝 · 두 번: 취소 · 30초 자동 종료(0.8부터 120초) |
 | transcribing | `인식 중…` | — |
 | confirm | `보낼까요?` / `“예시 질문입니다”` | 누르기: 전송 · 두 번: 취소 |
 | awaiting | `전송됨 · Chris 응답 대기 8초` | 두 번: 화면만 닫기(요청은 서버에서 계속) |

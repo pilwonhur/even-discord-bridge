@@ -13,6 +13,8 @@
     "client": "node --env-file-if-exists=.env src/cli.ts",
     "admin": "node --env-file-if-exists=.env src/admin.ts",
     "test": "node --test --test-reporter=spec tests/*.test.ts",
+    "check:private": "node scripts/privacy-check.ts",
+    "test:compat": "node --test --test-force-exit --test-reporter=spec tests/compat/*.test.ts",
     "typecheck": "tsc --noEmit -p ."
   },
   "devDependencies": {

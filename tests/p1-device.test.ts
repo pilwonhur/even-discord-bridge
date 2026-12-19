@@ -138,7 +138,7 @@ describe('P1-03 transcriptions (mock transcriber)', () => {
       assert.equal((await call(h, '/v1/transcriptions', { token, body: pcm(1000, 3000), ct: 'audio/wav' })).status, 415);
       assert.equal((await call(h, '/v1/transcriptions', { token, body: Buffer.alloc(10_001) })).json.error_code, 'audio_invalid');
       assert.equal((await call(h, '/v1/transcriptions', { token, body: pcm(100, 3000) })).json.error_code, 'audio_too_short');
-      assert.equal(MAX_PCM_BYTES, 960_000);
+      assert.equal(MAX_PCM_BYTES, 3_840_000);
       const big = await call(h, '/v1/transcriptions', { token, body: Buffer.alloc(MAX_PCM_BYTES + 2) }).catch(() => ({ status: 413, json: {} }));
       assert.equal(big.status, 413);
       assert.equal((await call(h, '/v1/transcriptions', { token: TOKEN, body: pcm(1000, 3000) })).status, 403);

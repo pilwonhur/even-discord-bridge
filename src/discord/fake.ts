@@ -39,6 +39,8 @@ export interface FakeOptions {
   chris?: { mode: MockChrisMode; delayMs?: number };
   /** Other assistant bots (registry responders) that answer like the mock Chris when mentioned. */
   responderBotIds?: string[];
+  /** Message IDs carry this time, as real Discord IDs do. Without it they only count up. */
+  now?: () => number;
 }
 
 export type SendFault =
@@ -197,7 +199,7 @@ export class FakeDiscord implements DiscordAdapter {
     silent?: boolean;
   }): FakeMessage {
     const msg: FakeMessage = {
-      id: String(++this.seq),
+      id: this.nextId(),
       channelId: m.channelId ?? this.opts.channelId,
       authorId: m.authorId,
       authorIsBot: m.authorIsBot ?? false,
@@ -233,6 +235,12 @@ export class FakeDiscord implements DiscordAdapter {
   }
 
   // ---- internals ------------------------------------------------------------
+
+  private nextId(): string {
+    const t = this.opts.now ? BigInt(this.opts.now() - 1_420_070_400_000) << 22n : 0n;
+    this.seq = (t > this.seq || (this.opts.now && this.messages.length === 0) ? t : this.seq) + 1n;
+    return String(this.seq);
+  }
 
   private exists(channelId: string): boolean {
     return channelId === this.opts.channelId || (this.opts.extraChannelIds ?? []).includes(channelId) || this.threads.has(channelId);

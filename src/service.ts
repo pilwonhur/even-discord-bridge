@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { RelayConfig } from './config.ts';
 import { correlate } from './correlation.ts';
+import { dueAt, postedAt, timeoutOf } from './deadline.ts';
 import type { Correlation } from './correlation.ts';
 import { SendError } from './discord/types.ts';
 import type { DiscordAdapter, IncomingMessage, TargetCheck } from './discord/types.ts';
@@ -13,7 +14,7 @@ import { responderOf, unknownView, viewOf } from './targets.ts';
 import type { Target, Targets, TargetView } from './targets.ts';
 import { isTemplateName, renderRequest, requestMarker } from './templates.ts';
 import type { TemplateName } from './templates.ts';
-import { cleanReply, renderVoiceRequest, statusMessage, voiceQuestion } from './voice.ts';
+import { DISCORD_MAX_CHARS, cleanReply, renderVoiceRequest, statusMessage, voiceQuestion } from './voice.ts';
 
 export interface ServiceDeps {
   config: RelayConfig;
@@ -33,7 +34,10 @@ export type SubmitResult =
   | { kind: 'created'; request: RequestRow }
   | { kind: 'replayed'; request: RequestRow }
   | { kind: 'idempotency_conflict' }
-  | { kind: 'busy'; inFlightStatus: RequestStatus | null }
+  /** remainingMs: at most this long until the other question's wait ends; null = unknown (an operator must look). */
+  | { kind: 'busy'; inFlightStatus: RequestStatus | null; remainingMs: number | null }
+  /** The assembled post would not fit into one Discord message; nothing was stored or sent. */
+  | { kind: 'too_long' }
   | { kind: 'not_ready'; problems: string[] };
 
 export interface RequestView {
@@ -74,6 +78,17 @@ export interface AskView {
   error_code: string | null;
   /** Where the question went (pinned at acceptance): the source label for the reply. */
   target: TargetView;
+  /** Is the question on Discord? null = not known (being sent, or the outcome was lost). */
+  posted: boolean | null;
+  /** How long this request waits for an answer in total, and how much of it is left (null once done). Relative on
+   *  purpose: the phone's clock may differ. While the post time is unknown this counts from the start of the send. */
+  timeout_ms: number;
+  remaining_ms: number | null;
+}
+
+/** A question from a paired G2 device: the transcript it sends (posted at most once). */
+export interface DeviceAsk {
+  transcriptId: string;
 }
 
 /** One row of the G2 app's answer history (GET /v1/ask/recent). The reply itself comes from GET /v1/ask/{id}. */
@@ -106,6 +121,9 @@ const SWITCH_BLOCKING: readonly RequestStatus[] = ['accepted', 'sending', 'await
 
 const MAX_429_RETRIES = 5;
 const CATCHUP_LIMIT = 100;
+/** Late answers missed while disconnected: how far back, and for how many questions, a reconnect looks. */
+const LATE_CATCHUP_MS = 24 * 3_600_000;
+const LATE_CATCHUP_MAX = 5;
 /** The glasses list (GET /v1/targets) re-discovers TFs when the last discovery is older than this. */
 const DISCOVERY_STALE_MS = 60_000;
 /** While no discovery has succeeded yet, a stored TF selection retries at most this often. */
@@ -168,6 +186,8 @@ export class RelayService {
     if (!r.ready) this.log.warn('readiness_failed', { problems: r.problems });
     await this.discoverTargets({ check: false });
     await this.refreshTargets();
+    // Waits that ended while the relay was down end first; a reply fetched by catch-up below is then late (PRD B-3).
+    this.sweep();
     await this.adapter.start({
       onMessage: (m) => this.handleMessage(m),
       onConnected: () => {
@@ -326,6 +346,7 @@ export class RelayService {
 
   /** FR-02: switch the device's target. Unknown/disabled/unavailable → refused, the current target stays. */
   async selectTarget(principalId: string, alias: string): Promise<SelectResult> {
+    this.sweep();
     const t = this.targets.get(alias);
     if (!t) return { ok: false, code: 'target_not_found' };
     if (t.alias !== this.targets.defaultAlias) {
@@ -376,11 +397,28 @@ export class RelayService {
    * P1 free text (already normalised by voice.ts). Without an Idempotency-Key, an identical
    * text from the same principal within DEDUP_WINDOW_MS returns the earlier request.
    */
-  submitText(principalId: string, idempotencyKey: string | null, target: Target, text: string): SubmitResult {
+  submitText(principalId: string, idempotencyKey: string | null, target: Target, text: string, device?: DeviceAsk): SubmitResult {
     const since = idempotencyKey ? null : this.now() - DEDUP_WINDOW_MS;
-    return this.submitCore(principalId, idempotencyKey ?? `auto-${randomUUID()}`, target, FREE_TEXT, textHash(target.alias, text), since, (id) =>
-      renderVoiceRequest({ requestId: id, principalId, responderBotId: this.responderBotId(target), voiceActions: responderOf(target).voiceActions, text, ownerTitle: this.cfg.ownerTitle }),
+    return this.submitCore(
+      principalId,
+      idempotencyKey ?? `auto-${randomUUID()}`,
+      target,
+      FREE_TEXT,
+      textHash(target.alias, text),
+      since,
+      (id) => renderVoiceRequest({ requestId: id, principalId, responderBotId: this.responderBotId(target), voiceActions: responderOf(target).voiceActions, text, ownerTitle: this.cfg.ownerTitle }),
+      device,
     );
+  }
+
+  /**
+   * A G2 question that already exists: the same Idempotency-Key, or the same transcript under another key. Looked up
+   * before the transcript's age and target are checked, so a lost response can be resolved at any time (PRD A-14, A-15).
+   */
+  findDeviceAsk(principalId: string, idempotencyKey: string | null, transcriptId: string): RequestRow | 'conflict' | undefined {
+    const byKey = idempotencyKey ? this.store.findByIdempotency(principalId, idempotencyKey) : undefined;
+    if (byKey?.transcript_id) return byKey.transcript_id === transcriptId ? byKey : 'conflict';
+    return this.store.findByTranscript(principalId, transcriptId);
   }
 
   private submitCore(
@@ -391,7 +429,9 @@ export class RelayService {
     hash: string,
     dedupSince: number | null,
     render: (id: string) => string,
+    device?: DeviceAsk,
   ): SubmitResult {
+    this.sweep(); // a wait that is over no longer holds the target
     const existing = this.store.findByIdempotency(principalId, idempotencyKey);
     if (existing) return existing.body_hash === hash ? { kind: 'replayed', request: existing } : { kind: 'idempotency_conflict' };
     const recent = () => (dedupSince === null ? undefined : this.store.findRecentSame(principalId, hash, dedupSince));
@@ -405,11 +445,13 @@ export class RelayService {
 
     const id = this.newId();
     const now = this.now();
+    const rendered = render(id);
+    if (rendered.length > DISCORD_MAX_CHARS) return { kind: 'too_long' };
     let request: RequestRow;
     try {
       request = this.store.tx(() => {
         // Re-check inside the write transaction (concurrent identical POSTs).
-        const again = this.store.findByIdempotency(principalId, idempotencyKey) ?? recent();
+        const again = this.store.findByIdempotency(principalId, idempotencyKey) ?? (device ? this.store.findByTranscript(principalId, device.transcriptId) : recent());
         if (again) return again;
         return this.store.insertAccepted(
           {
@@ -423,8 +465,10 @@ export class RelayService {
             channel_id: target.channelId,
             target_version: target.version,
             template,
-            rendered_text: render(id),
+            rendered_text: rendered,
             nonce: id.replace(/-/g, '').slice(0, 25),
+            reply_timeout_ms: device ? this.cfg.g2ReplyTimeoutMs : this.cfg.replyTimeoutMs,
+            transcript_id: device?.transcriptId ?? null,
           },
           now,
         );
@@ -436,23 +480,32 @@ export class RelayService {
         if (dedupSince !== null && inflight && inflight.principal_id === principalId && inflight.body_hash === hash && inflight.created_at >= dedupSince) {
           return { kind: 'replayed', request: inflight };
         }
-        return { kind: 'busy', inFlightStatus: inflight?.status ?? null };
+        return { kind: 'busy', inFlightStatus: inflight?.status ?? null, remainingMs: inflight && inflight.status !== 'delivery_unknown' ? this.remainingMs(inflight, now) : null };
       }
       throw e;
     }
-    if (request.id !== id) return request.body_hash === hash ? { kind: 'replayed', request } : { kind: 'idempotency_conflict' };
+    if (request.id !== id) return request.body_hash === hash || device ? { kind: 'replayed', request } : { kind: 'idempotency_conflict' };
     this.log.info('request_accepted', { request_id: id, template, target: target.alias });
     this.track(this.dispatch(id));
     return { kind: 'created', request };
   }
 
-  /** Long-poll helper: resolves when the request leaves the in-flight states, `ms` elapse, or the client goes away. */
-  async waitWhileInFlight(id: string, ms: number, aborted: () => boolean = () => false): Promise<void> {
+  /**
+   * Long-poll helper: resolves when the request leaves the in-flight states, `ms` elapse, or the client goes away.
+   * `phases` (G2 app): also when it goes from being sent to posted or to delivery_unknown, so the lens can say so.
+   * The HTTP wait runs on real time; whether the answer is still in time is only ever judged by sweep() (this.now()).
+   */
+  async waitWhileInFlight(id: string, ms: number, aborted: () => boolean = () => false, phases = false): Promise<void> {
     const end = Date.now() + ms;
+    const phase = (s: RequestStatus) => (s === 'accepted' ? 'sending' : s);
+    let first: string | null = null;
     for (;;) {
       if (this.waitsAborted || aborted()) return;
+      this.sweep();
       const r = this.store.get(id);
       if (!r || !IN_FLIGHT.includes(r.status) || Date.now() >= end) return;
+      first ??= phase(r.status);
+      if (phases && phase(r.status) !== first) return;
       await new Promise((res) => setTimeout(res, 200));
     }
   }
@@ -464,25 +517,37 @@ export class RelayService {
 
   /** Principal-scoped display view for voice clients. */
   askView(principalId: string, id: string): AskView | undefined {
+    this.sweep();
     const r = this.store.get(id);
     if (!r || r.principal_id !== principalId) return undefined;
     const parts = this.store.parts(id).filter((p) => p.text);
     const text = parts.length ? cleanReply(parts.map((p) => p.text).join('\n'), r.id) : '';
     const t = this.targets.lookup(r.target);
+    const target = t ? viewOf(t) : unknownView(r.target);
+    const name = target.responder || 'Chris';
+    const done = !IN_FLIGHT.includes(r.status);
     return {
       request_id: r.id,
       status: r.status,
-      done: !IN_FLIGHT.includes(r.status),
+      done,
       reply_available: text.length > 0,
-      reply: text || statusMessage(r.status, r.error_code) || 'Chris의 답에 표시할 내용이 없습니다. Discord에서 확인해 주세요.',
+      reply: text || statusMessage(r.status, r.error_code, name) || `${name}의 답에 표시할 내용이 없습니다. Discord에서 확인해 주세요.`,
       late_reply: parts.some((p) => p.late === 1),
       error_code: r.error_code,
-      target: t ? viewOf(t) : unknownView(r.target),
+      target,
+      posted: r.discord_message_id !== null || r.first_reply_at !== null || parts.length > 0 ? true : r.status === 'accepted' || r.status === 'failed' ? false : null,
+      timeout_ms: timeoutOf(r, this.cfg.replyTimeoutMs),
+      remaining_ms: done ? null : this.remainingMs(r, this.now()),
     };
+  }
+
+  private remainingMs(r: RequestRow, now: number): number {
+    return Math.max(0, dueAt(r, this.cfg.replyTimeoutMs) - now);
   }
 
   /** This principal's newest requests (at most RECENT_MAX), newest first. Principal-scoped like askView. */
   recentAsks(principalId: string, limit = RECENT_MAX): RecentAsk[] {
+    this.sweep();
     return this.store.recentOf(principalId, Math.min(RECENT_MAX, Math.max(1, limit))).map((r) => {
       const parts = this.store.parts(r.id).filter((p) => p.text);
       const t = this.targets.lookup(r.target);
@@ -501,6 +566,7 @@ export class RelayService {
 
   /** Principal-scoped read. Returns undefined for unknown IDs and other principals' IDs alike. */
   view(principalId: string, id: string): RequestView | undefined {
+    this.sweep();
     const r = this.store.get(id);
     if (!r || r.principal_id !== principalId) return undefined;
     const parts = this.store.parts(id);
@@ -566,13 +632,7 @@ export class RelayService {
           nonce: r.nonce,
           silent: r.template === FREE_TEXT,
         });
-        const now = this.now();
-        this.store.transition(id, ['sending', 'delivery_unknown'], 'awaiting_reply', now, {
-          discord_message_id: messageId,
-          sent_at: now,
-          deadline_at: now + this.cfg.replyTimeoutMs,
-          error_code: null,
-        });
+        this.markPosted(r, messageId, ['sending', 'delivery_unknown']);
         this.log.info('request_posted', { request_id: id, discord_message_id: messageId });
         return;
       } catch (e) {
@@ -596,6 +656,14 @@ export class RelayService {
     }
   }
 
+  /** Posted: the wait runs from the moment Discord created the post, however late the relay learns of it (PRD B-1, B-2). */
+  private markPosted(r: RequestRow, messageId: string, from: readonly RequestStatus[], detail?: string): void {
+    const now = this.now();
+    const t = postedAt(r, messageId, now);
+    this.store.transition(r.id, from, 'awaiting_reply', now, { discord_message_id: messageId, sent_at: t, deadline_at: t + timeoutOf(r, this.cfg.replyTimeoutMs), error_code: null }, detail);
+    this.sweep();
+  }
+
   /**
    * Bounded scan of recent channel history for the relay bot's own post carrying
    * this request's marker. Never re-posts. If not found, the request stays
@@ -613,13 +681,7 @@ export class RelayService {
     }
     const own = msgs.find((m) => m.authorId === this.cfg.relayBotId && m.content.includes(requestMarker(id)));
     if (own) {
-      const now = this.now();
-      this.store.transition(id, ['delivery_unknown'], 'awaiting_reply', now, {
-        discord_message_id: own.id,
-        sent_at: r.sent_at ?? now,
-        deadline_at: now + this.cfg.replyTimeoutMs,
-        error_code: null,
-      }, 'recovered_own_post');
+      this.markPosted(r, own.id, ['delivery_unknown'], 'recovered_own_post');
       this.log.info('delivery_confirmed_by_scan', { request_id: id, discord_message_id: own.id });
     } else {
       this.store.event(id, this.now(), 'recovery_scan_no_match');
@@ -648,12 +710,15 @@ export class RelayService {
 
   /** Bounded REST catch-up for replies missed while the gateway was down. */
   private async catchUp(): Promise<void> {
-    for (const r of this.store.listByStatus(['awaiting_reply', 'delivery_unknown'])) {
+    const waiting = this.store.listByStatus(['awaiting_reply', 'delivery_unknown']);
+    for (const r of waiting) {
+      if (r.status !== 'delivery_unknown') continue;
+      await this.recoverOwnPost(r.id).catch((e) => this.log.warn('catchup_failed', { request_id: r.id, error: String(e) }));
+    }
+    // Waits that ended meanwhile are included: their missed answer is late but must still be readable.
+    const ended = this.store.unansweredTimeouts(this.now() - LATE_CATCHUP_MS, LATE_CATCHUP_MAX);
+    for (const r of [...waiting, ...ended]) {
       try {
-        if (r.status === 'delivery_unknown') {
-          await this.recoverOwnPost(r.id);
-          continue;
-        }
         if (!r.discord_message_id) continue;
         const msgs = await this.adapter.fetchMessages(r.channel_id, { afterId: r.discord_message_id, limit: CATCHUP_LIMIT });
         for (const m of msgs) this.handleMessage(m);
@@ -665,6 +730,10 @@ export class RelayService {
 
   // ---- timeouts -------------------------------------------------------------
 
+  /**
+   * Ends every wait whose deadline has been reached (a reply received at the deadline is late). Besides the timer this
+   * runs before anything reads or changes a request, so the outcome never depends on when the timer fired (PRD B-3).
+   */
   sweep(): void {
     const now = this.now();
     for (const r of this.store.listByStatus(['awaiting_reply'])) {
@@ -682,6 +751,7 @@ export class RelayService {
   // ---- inbound --------------------------------------------------------------
 
   handleMessage(m: IncomingMessage): void {
+    this.sweep();
     const now = this.now();
     const key = m.type === 'create' ? `c:${m.id}` : `u:${m.id}:${m.editedTimestamp ?? ''}`;
     if (!this.store.markProcessed(key, now)) return; // duplicate gateway/catch-up event
@@ -739,6 +809,11 @@ export class RelayService {
     const hasContent = m.content.trim().length > 0;
     const existing = this.store.parts(r.id);
 
+    // Posted at an unknown time and answered after the provisional deadline: late as well (PRD B-5).
+    if ((r.status === 'sending' || r.status === 'delivery_unknown') && dueAt(r, this.cfg.replyTimeoutMs) <= now) {
+      this.store.transition(r.id, ['sending', 'delivery_unknown'], 'timed_out', now, { timed_out_at: now, error_code: 'reply_timeout' }, 'post_time_unknown');
+      r.status = 'timed_out';
+    }
     this.store.tx(() => {
       const late = r.status === 'timed_out' || r.status === 'ambiguous_response' || r.status === 'failed';
       this.store.insertPart({

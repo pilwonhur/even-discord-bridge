@@ -1,5 +1,6 @@
 // Configuration loading with fail-fast validation (02_TECHNICAL_DESIGN §6).
 // Secrets are only read from the environment; they are never logged.
+import { DEFAULT_REPLY_TIMEOUT_MS, MAX_REPLY_TIMEOUT_MS } from './deadline.ts';
 import { legacyTargets, loadTargetsFile } from './targets.ts';
 import type { Targets } from './targets.ts';
 
@@ -24,7 +25,10 @@ export interface RelayConfig {
   targets: Targets;
   /** How relayed posts refer to the owner, e.g. "Discord에서 <title> 확인" (RELAY_OWNER_TITLE, default 사용자). */
   ownerTitle: string;
+  /** Siri, CLI and other non-G2 requests (RELAY_REPLY_TIMEOUT_SECONDS, default 120, at most 240). */
   replyTimeoutMs: number;
+  /** Paired G2 devices: fixed at 240 s (owner decision 1, 2026-12-19), not configurable. */
+  g2ReplyTimeoutMs: number;
   /** CORS origins for browser clients (Even Hub WebView). Comma-separated RELAY_ALLOWED_ORIGIN. */
   allowedOrigins: string[];
   textRetentionDays: number;
@@ -42,6 +46,9 @@ export interface RelayConfig {
   whisperModel: string;
   /** Loudest-50ms-frame RMS below this is treated as no speech (whisper invents text on silence). */
   sttMinRms: number;
+  /** Live text on the glasses while speaking (src/live.ts). On unless RELAY_LIVE_STT=0; without whisper-server it is not offered. */
+  liveStt: boolean;
+  whisperServerBin: string;
 }
 
 export class ConfigError extends Error {}
@@ -135,7 +142,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
     targetAlias,
     targets: targets ?? legacyTargets(targetAlias, ids.channelId),
     ownerTitle: env.RELAY_OWNER_TITLE || '사용자',
-    replyTimeoutMs: int(env, 'RELAY_REPLY_TIMEOUT_SECONDS', 120, problems) * 1000,
+    replyTimeoutMs: int(env, 'RELAY_REPLY_TIMEOUT_SECONDS', DEFAULT_REPLY_TIMEOUT_MS / 1000, problems) * 1000,
+    g2ReplyTimeoutMs: MAX_REPLY_TIMEOUT_MS,
     allowedOrigins: (env.RELAY_ALLOWED_ORIGIN || '').split(',').map((x) => x.trim()).filter(Boolean),
     textRetentionDays: int(env, 'RELAY_TEXT_RETENTION_DAYS', 7, problems),
     metadataRetentionDays: int(env, 'RELAY_METADATA_RETENTION_DAYS', 30, problems),
@@ -148,7 +156,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
     whisperBin: env.RELAY_WHISPER_BIN || '/opt/homebrew/bin/whisper-cli',
     whisperModel: env.RELAY_WHISPER_MODEL || `${env.HOME ?? ''}/.cache/whisper/ggml-small.bin`,
     sttMinRms: int(env, 'RELAY_STT_MIN_RMS', 500, problems),
+    liveStt: env.RELAY_LIVE_STT !== '0',
+    whisperServerBin: env.RELAY_WHISPER_SERVER_BIN || '/opt/homebrew/bin/whisper-server',
   };
+  if (cfg.replyTimeoutMs > MAX_REPLY_TIMEOUT_MS) problems.push(`RELAY_REPLY_TIMEOUT_SECONDS must be at most ${MAX_REPLY_TIMEOUT_MS / 1000}`);
   // Only wildcard: 'http://127.0.0.1:*' (installed Even app, port changes per launch).
   if (!/^[^\n<>@`*_~|]{1,20}$/.test(cfg.ownerTitle)) problems.push('RELAY_OWNER_TITLE must be 1..20 characters without newlines or Discord markup');
   for (const o of cfg.allowedOrigins) if (o !== 'http://127.0.0.1:*' && (o.includes('*') || !/^https?:\/\/[^/\s]+$/.test(o))) problems.push(`RELAY_ALLOWED_ORIGIN entry invalid: ${o}`);

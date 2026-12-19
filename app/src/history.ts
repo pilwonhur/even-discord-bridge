@@ -39,8 +39,9 @@ export function clip(text: string, max: number): string {
 
 /** How the answer stands, in a few words; '' for a normal answer. */
 export function stateText(r: RecentItem): string {
+  if (r.status === 'delivery_unknown') return '게시 확인 안 됨';
   if (!r.done) return '답 기다리는 중';
-  if (!r.reply_available) return '답 없음';
+  if (!r.reply_available) return r.status === 'timed_out' ? '시간 초과' : r.status === 'failed' ? '전송 실패' : r.status === 'ambiguous_response' ? '답 연결 불확실' : '답 없음';
   return r.late_reply ? '늦은 답' : '';
 }
 

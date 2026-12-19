@@ -9,6 +9,8 @@ import { FakeDiscord } from './discord/fake.ts';
 import { RealDiscord } from './discord/real.ts';
 import type { DiscordAdapter } from './discord/types.ts';
 import { createLogger } from './log.ts';
+import { LiveHub, WhisperServer } from './live.ts';
+import type { LiveRecogniser } from './live.ts';
 import type { Logger } from './log.ts';
 import { RelayService } from './service.ts';
 import type { ServiceDeps } from './service.ts';
@@ -26,6 +28,8 @@ export interface App {
   logger: Logger;
   listen(): Promise<number>;
   close(): Promise<void>;
+  /** Stops live text only (the device test server closes the parts itself). */
+  closeLive(): void;
 }
 
 export interface AppOverrides extends Partial<Pick<ServiceDeps, 'now' | 'sleep' | 'newId' | 'sweepIntervalMs'>> {
@@ -34,6 +38,8 @@ export interface AppOverrides extends Partial<Pick<ServiceDeps, 'now' | 'sleep' 
   /** Extra principals (tests: multi-principal isolation). */
   extraPrincipals?: { principalId: string; token: string; scopes?: ('template' | 'free_text')[] }[];
   transcriber?: Transcriber;
+  /** Stand-in for whisper-server (not used with RELAY_LIVE_STT=0). */
+  liveRecogniser?: LiveRecogniser;
 }
 
 export function createApp(config: RelayConfig, o: AppOverrides = {}): App {
@@ -59,6 +65,9 @@ export function createApp(config: RelayConfig, o: AppOverrides = {}): App {
   const auth = new Authenticator([...principals, ...(o.extraPrincipals ?? [])], pairing.lookup);
   const limiter = new RateLimiter(config.rateLimitPerMinute);
   const transcriber = o.transcriber ?? new WhisperCli({ bin: config.whisperBin, modelPath: config.whisperModel });
+  const live = config.liveStt
+    ? new LiveHub({ recogniser: o.liveRecogniser ?? new WhisperServer({ bin: config.whisperServerBin, modelPath: config.whisperModel }), minRms: config.sttMinRms, logger })
+    : undefined;
   const server = createApiServer({
     service,
     auth,
@@ -73,6 +82,9 @@ export function createApp(config: RelayConfig, o: AppOverrides = {}): App {
     transcriber,
     store,
     sttMinRms: config.sttMinRms,
+    live,
+    // One upload a second and one long poll per new text; separate, so it never uses up the limit for questions.
+    liveLimiter: new RateLimiter(300),
     now: o.now,
   });
 
@@ -90,6 +102,7 @@ export function createApp(config: RelayConfig, o: AppOverrides = {}): App {
       const addr = server.address();
       return typeof addr === 'object' && addr ? addr.port : config.port;
     },
+    closeLive: () => live?.close(),
     async close() {
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       service.abortWaits(); // release long-poll /v1/ask responses so close() does not hang
@@ -98,6 +111,7 @@ export function createApp(config: RelayConfig, o: AppOverrides = {}): App {
       await closed;
       clearInterval(reaper);
       server.closeAllConnections();
+      live?.close();
       await service.stop();
       store.close();
     },
